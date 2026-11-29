@@ -95,6 +95,26 @@ class MqttV2Tests(TransactionTestCase):
         self.assertEqual(device.mqtt_success_count, 1)
         self.assertFalse(_device_snapshot(device, device.last_heartbeat_at + timedelta(seconds=31))["online"])
 
+    def test_heartbeat_records_restart_once(self):
+        self.receive(MQTT_TOPIC_HEARTBEAT, self.heartbeat(uptime_ms=80169))
+        self.receive(MQTT_TOPIC_HEARTBEAT, self.heartbeat(
+            message_id="a83f921b-00000002", uptime_ms=70000,
+        ))
+        self.assertFalse(DeviceLog.objects.exists())
+
+        restarted = self.heartbeat(message_id="a9b4ba96-306709a7", uptime_ms=10059)
+        self.receive(MQTT_TOPIC_HEARTBEAT, restarted)
+        self.receive(MQTT_TOPIC_HEARTBEAT, restarted)
+        self.receive(MQTT_TOPIC_HEARTBEAT, self.heartbeat(
+            message_id="a9b4ba96-306709a8", uptime_ms=20059,
+        ))
+        event = DeviceLog.objects.get()
+        self.assertEqual(event.device.device_id, "ESP32_001")
+        self.assertEqual((event.event, event.level, event.uptime_ms), (
+            "DEVICE_RESTARTED", "INFO", 10059,
+        ))
+        self.assertIn("Mã reset: 1", event.message)
+
     def test_telemetry_duplicate_and_conflict(self):
         original = self.envelope("telemetry", **telemetry())
         self.receive(MQTT_TOPIC_TELEMETRY, original)

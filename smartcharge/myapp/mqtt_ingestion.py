@@ -15,7 +15,7 @@ from django.db.models import F
 from django.utils import timezone
 
 from .iot_services import EVENT_PATTERN, _optional_integer
-from .models import ChargerDevice, MqttAttempt, MqttReceipt
+from .models import ChargerDevice, DeviceLog, MqttAttempt, MqttReceipt
 from .mqtt_config import ack_topic
 from .device_identity import DEVICE_ID_PATTERN, version_parts
 
@@ -106,6 +106,23 @@ def process_heartbeat(device, data, received_at):
     if not _firmware(data.get("firmware_version")) or health["min_free_heap"] > health["free_heap"]:
         raise Rejected("INVALID_PAYLOAD")
     health["firmware_version"] = data["firmware_version"]
+    boot_id = data["message_id"].split("-", 1)[0].lower()
+    previous_boot_id = device.mqtt_health.get("boot_id")
+    previous_uptime = device.mqtt_health.get("uptime_ms")
+    health["boot_id"] = boot_id
+    uptime = health["uptime_ms"]
+    if (previous_boot_id and boot_id != previous_boot_id
+            and isinstance(previous_uptime, int) and uptime < previous_uptime):
+        DeviceLog.objects.create(
+            device=device,
+            level="INFO",
+            event="DEVICE_RESTARTED",
+            message=(
+                f"Thiết bị đã khởi động lại. Uptime giảm từ {previous_uptime} "
+                f"xuống {uptime} ms. Mã reset: {health['reset_reason']}."
+            ),
+            uptime_ms=uptime,
+        )
     ChargerDevice.objects.filter(pk=device.pk).update(
         mqtt_health=health, last_heartbeat_at=received_at, last_seen_at=received_at,
     )
