@@ -12,6 +12,10 @@
   <body>
     <div class="container">
       <h1 class="title">Thanh toán trạm sạc</h1>
+      {% if charging_preview %}
+      <p class="subtitle">Chế độ thử nghiệm MQTT. Thanh toán và lệnh sạc đang tắt.</p>
+      <button type="button" class="start-btn" disabled>Bắt đầu sạc</button>
+      {% else %}
       <p class="subtitle">
         Nhấn "Bắt đầu sạc", sau đó chọn số tiền. Hệ thống sẽ hiển thị mã QR và
         đếm ngược thời gian thanh toán.
@@ -51,8 +55,10 @@
 
         <p id="countdown" class="countdown" style="display: none"></p>
       </div>
+      {% endif %}
     </div>
 
+    {% if not charging_preview %}
     <script>
       // Map số tiền -> URL hình QR (static/img)
       const qrMap = {
@@ -319,5 +325,6 @@
       // Khi mới load trang, đảm bảo ở trạng thái "trang đầu"
       resetUI();
     </script>
+    {% endif %}
   </body>
 </html>

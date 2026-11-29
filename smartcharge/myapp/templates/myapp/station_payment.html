@@ -1,0 +1,35 @@
+{% load static %}
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="5">
+  <title>Thanh toán trạm sạc</title>
+  <link rel="stylesheet" href="{% static 'css/payment.css' %}">
+</head>
+<body>
+  <main class="container">
+    <h1 class="title">Thanh toán trạm sạc</h1>
+    <p class="subtitle">10.000đ mỗi phiên</p>
+    {% if demo %}<p>Chế độ thử nghiệm. Thanh toán và lệnh sạc đang tắt.</p>{% endif %}
+    <ul>
+      {% for station in stations %}
+        <li><a href="?station={{ station.logical }}">{{ station.logical }}</a> · {{ station.status }}</li>
+      {% empty %}
+        <li>Chưa có trụ sạc được cấu hình.</li>
+      {% endfor %}
+    </ul>
+    {% if selected %}
+      <section class="qr-card">
+        <h2>{{ selected.logical }}</h2>
+        <p>{{ selected.status }}</p>
+        {% if selected.qr %}
+          <img class="qr-img" src="data:image/png;base64,{{ selected.qr }}" alt="VietQR thanh toán">
+          <p>Nội dung chuyển khoản <strong>{{ selected.memo }}</strong></p>
+        {% endif %}
+      </section>
+    {% endif %}
+  </main>
+</body>
+</html>

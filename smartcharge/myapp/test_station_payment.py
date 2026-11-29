@@ -1,0 +1,277 @@
+import base64
+import io
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from pathlib import Path
+from threading import Barrier
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import zxingcpp
+from PIL import Image
+from django.db import OperationalError, close_old_connections
+from django.test import SimpleTestCase, TransactionTestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
+
+from mqtt_subscriber import mark_session_done, on_payment_message
+
+from . import payment_wire as wire
+from .models import ChargerDevice, ChargerPort, PaymentOrder, StationTransfer
+from .station_payment import VIETNAM, prepare_order, pump
+
+KEY = "01" * 32
+KEYS = {"ESP32_001": KEY, "ESP32_002": "02" * 32}
+ROUTES = {"ESP32_001": "alias-1", "ESP32_002": "alias-2"}
+
+
+@override_settings(
+    STATION_PAYMENT_MODE="live", STATION_PAYMENT_ROUTES=json.dumps(ROUTES),
+    STATION_PAYMENT_BANK_BIN="970436", MQTT_PUBLIC_TEST_MODE=False,
+    MQTT_BROKER="private.example", MQTT_USERNAME="backend", MQTT_PASSWORD="mock-password",
+    SEPAY_WEBHOOK_API_KEY="mock-webhook", SEPAY_ACCOUNT_NUMBER="999999999999",
+)
+class StationPaymentTests(TransactionTestCase):
+    def setUp(self):
+        keys = {f"STATION_PAYMENT_KEY_{logical}": key for logical, key in KEYS.items()}
+        patcher = patch.dict("os.environ", keys)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.mqtt = Mock()
+        self.port_ids = {
+            alias: ChargerPort.objects.create(
+                device=ChargerDevice.objects.create(device_id=alias), port_no=1,
+            ).pk for alias in ROUTES.values()
+        }
+
+    def receive(self, alias, kind, payload):
+        on_payment_message(self.mqtt, None, SimpleNamespace(
+            topic=f"{wire.PREFIX}/{alias}/{kind}", retain=False, payload=json.dumps(payload).encode(),
+        ))
+
+    def state(self, alias, seq, status="READY", session="", kind="state", **fields):
+        logical = next(logical for logical, route in ROUTES.items() if route == alias)
+        payload = wire.signed(
+            bytes.fromhex(KEYS[logical]), kind, alias, logical,
+            **{"session_id": session, "seq": seq, "status": status, "energy_wh": "0.000",
+               "expires_at": int(timezone.now().timestamp()) + 60, **fields},
+        )
+        self.receive(alias, kind, payload)
+        return payload
+
+    def checkout(self, logical):
+        return self.client.get(reverse("myapp:payment_order"), {"station": logical})
+
+    def order(self, alias="alias-1"):
+        return PaymentOrder.objects.get(port_id=self.port_ids[alias], station_active=True)
+
+    def transfer(self, order, tx_id, **overrides):
+        event = {
+            "id": tx_id,
+            "accountNumber": "999999999999",
+            "transferType": "in",
+            "transferAmount": 10000,
+            "transactionDate": timezone.now().astimezone(VIETNAM).strftime("%Y-%m-%d %H:%M:%S"),
+            "content": f"ABC {order.qr_command['payment_content']} IB",
+            "code": None,
+            **overrides,
+        }
+        return self.client.post(
+            reverse("myapp:sepay_webhook"), event, content_type="application/json",
+            HTTP_AUTHORIZATION="Apikey mock-webhook",
+        )
+
+    def test_separate_stations_and_identical_mqtt_and_web_qr(self):
+        self.state("alias-1", 1)
+        self.state("alias-2", 1)
+        self.mqtt.reset_mock()
+        pump(self.mqtt)
+        self.assertEqual(PaymentOrder.objects.count(), 2)
+        self.assertEqual(self.mqtt.publish.call_count, 2)
+        for call in self.mqtt.publish.call_args_list:
+            topic, payload = call.args
+            routing = topic.split("/")[-2]
+            order = self.order(routing)
+            self.assertEqual(json.loads(payload), order.qr_command)
+            self.assertEqual(call.kwargs, {"qos": 1, "retain": False})
+            response = self.checkout(order.qr_command["logical_device"])
+            png = base64.b64decode(response.context["selected"]["qr"])
+            decoded = zxingcpp.read_barcode(Image.open(io.BytesIO(png)))
+            self.assertEqual(decoded.text, order.qr_command["qr_payload"])
+            self.assertNotContains(response, self.order(
+                "alias-2" if routing == "alias-1" else "alias-1"
+            ).qr_command["payment_content"])
+        self.assertEqual(self.transfer(self.order(), 110).status_code, 200)
+        self.assertIsNotNone(self.order().session_id)
+        self.assertIsNone(self.order("alias-2").session_id)
+
+    def test_webhook_reconciliation_and_transaction_idempotency(self):
+        self.state("alias-1", 1)
+        pump(self.mqtt)
+        order = self.order()
+        cases = {
+            1: ("UNMATCHED", {"content": "unrelated"}),
+            2: ("UNDERPAID", {"transferAmount": 9999}),
+            3: ("OVERPAID", {"transferAmount": 10001}),
+            4: ("ACCEPTED", {}),
+            5: ("EXTRA_TRANSFER", {}),
+        }
+        for tx_id, (result, fields) in cases.items():
+            with self.subTest(result=result):
+                self.assertEqual(self.transfer(order, tx_id, **fields).status_code, 200)
+                self.assertEqual(StationTransfer.objects.get(transaction_id=tx_id).result, result)
+        self.assertEqual(self.transfer(order, 4).status_code, 200)
+        self.assertEqual(self.transfer(order, 6, accountNumber="wrong").status_code, 400)
+        self.assertEqual(StationTransfer.objects.count(), 5)
+        self.assertEqual(self.order().session.sepay_transaction_id, "4")
+
+    def test_valid_transfer_while_offline_locks_order_for_reconciliation(self):
+        self.state("alias-1", 1)
+        pump(self.mqtt)
+        order = self.order()
+        port = order.port
+        port.payment_state["seen"] = 0
+        port.save(update_fields=["payment_state"])
+
+        self.assertEqual(self.transfer(order, 98).status_code, 200)
+        self.assertEqual(StationTransfer.objects.get(transaction_id=98).result, "PAID_NEEDS_REVIEW")
+        order.refresh_from_db()
+        self.assertEqual(order.session.status, "paid")
+        self.assertEqual(order.start_command, {})
+        self.mqtt.reset_mock()
+        pump(self.mqtt)
+        self.assertFalse(self.mqtt.publish.called)
+        self.assertEqual(self.order().pk, order.pk)
+        self.assertIsNone(self.checkout("ESP32_001").context["selected"]["qr"])
+
+    def test_expired_order_never_pays_a_replacement(self):
+        self.state("alias-1", 1)
+        pump(self.mqtt)
+        expired = self.order()
+        PaymentOrder.objects.filter(pk=expired.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
+        pump(self.mqtt)
+        self.assertNotEqual(expired.pk, self.order().pk)
+        self.assertEqual(self.transfer(expired, 99).status_code, 200)
+        self.assertEqual(StationTransfer.objects.get(transaction_id=99).result, "LATE")
+        self.assertIsNone(self.order().session_id)
+
+    def test_durable_retry_ack_is_not_state_sync_and_duplicate_done(self):
+        self.state("alias-1", 1)
+        pump(self.mqtt)
+        order = self.order()
+        self.state("alias-1", 2, "QR_DISPLAYED", order.session_code, kind="sync")
+        pump(self.mqtt)
+        self.assertEqual(self.order().qr_command, order.qr_command)
+        self.transfer(order, 100)
+        order = self.order()
+        self.assertEqual(order.session.status, "assigned")
+        self.assertIsNone(mark_session_done("alias-1", 1))
+        fresh_mqtt_client = Mock()
+        pump(fresh_mqtt_client)
+        pump(fresh_mqtt_client)
+        self.assertEqual(fresh_mqtt_client.publish.call_count, 2)
+        for call in fresh_mqtt_client.publish.call_args_list:
+            self.assertEqual(json.loads(call.args[1]), order.start_command)
+        ack = wire.signed(
+            bytes.fromhex(KEY), "ack", "alias-1", "ESP32_001", acked_type="start",
+            acked_message_id=order.start_command["message_id"], status="SUCCESS",
+        )
+        self.receive("alias-1", "ack", ack)
+        self.assertEqual(self.order().session.status, "assigned")
+        self.state("alias-1", 3, "STARTED", order.session_code, kind="sync")
+        self.assertEqual(self.order().session.status, "charging")
+        done = self.state("alias-1", 4, "DONE", order.session_code)
+        initial_ack = self.mqtt.publish.call_args
+        self.receive("alias-1", "state", done)
+        self.assertEqual(self.mqtt.publish.call_args, initial_ack)
+        pump(self.mqtt)
+        order.refresh_from_db()
+        self.assertEqual(order.session.status, "done")
+        self.assertNotEqual(order.pk, self.order().pk)
+
+    def test_two_workers_and_customers_reuse_single_order(self):
+        self.state("alias-1", 1)
+        barrier = Barrier(2)
+
+        def run():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=5)
+                return prepare_order(self.port_ids["alias-1"], timezone.now()).pk
+            except OperationalError:
+                return None  # SQLite retries on the next dispatch tick.
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: run(), range(2)))
+        pump(self.mqtt)
+        self.assertEqual(PaymentOrder.objects.count(), 1)
+        for result in results:
+            self.assertIn(result, (None, self.order().pk))
+        self.assertEqual(self.checkout("ESP32_001").context["selected"]["memo"],
+                         self.checkout("ESP32_001").context["selected"]["memo"])
+
+    def test_rejects_bad_signature_wrong_session_and_stale_sequence(self):
+        ready = self.state("alias-1", 2)
+        pump(self.mqtt)
+        order = self.order()
+        self.transfer(order, 77)
+        self.mqtt.reset_mock()
+
+        self.receive("alias-2", "state", ready)
+        self.receive("alias-1", "state", {**ready, "seq": 9})
+        self.state("alias-1", 1, "STARTED", order.session_code)
+        self.state("alias-1", 3, "DONE", "00000000")
+        self.state("alias-1", 3, "DONE", order.session_code,
+                   expires_at=int(timezone.now().timestamp()) - 1)
+        self.assertEqual(self.order().session.status, "assigned")
+        self.assertFalse(self.mqtt.publish.called)
+
+    @override_settings(
+        MQTT_PUBLIC_TEST_MODE=True, MQTT_PUBLIC_TEST_DEVICE="SC_TEST_0123456789abcdef",
+        MQTT_PUBLIC_TEST_LOGICAL_DEVICE="ESP32_001", MQTT_BROKER="broker.emqx.io",
+        STATION_PAYMENT_MQTT_BROKER="private-payment.example",
+        STATION_PAYMENT_MQTT_USERNAME="payment-backend",
+        STATION_PAYMENT_MQTT_PASSWORD="mock-password",
+    )
+    def test_private_payment_can_run_with_public_monitoring(self):
+        from mqtt_subscriber import _subscriptions
+        from .station_payment import mqtt_connection
+
+        self.assertTrue(all("/test/" in topic for topic, _ in _subscriptions()))
+        self.assertEqual(mqtt_connection()["hostname"], "private-payment.example")
+        self.state("alias-1", 1)
+        pump(self.mqtt)
+        self.assertTrue(self.order().qr_command)
+
+    @override_settings(MQTT_PUBLIC_TEST_MODE=True, MQTT_BROKER="broker.emqx.io",
+                       STATION_PAYMENT_MQTT_BROKER="")
+    def test_public_broker_cannot_be_used_for_live_payment(self):
+        self.state("alias-1", 1)
+        pump(self.mqtt)
+        self.assertFalse(self.mqtt.publish.called)
+        self.assertEqual(PaymentOrder.objects.count(), 0)
+
+    @override_settings(STATION_PAYMENT_MODE="demo", MQTT_PUBLIC_TEST_MODE=True)
+    def test_demo_has_no_bank_or_mqtt_control(self):
+        pump(self.mqtt)
+        self.assertFalse(self.mqtt.publish.called)
+        self.assertEqual(PaymentOrder.objects.count(), 0)
+        response = self.checkout("ESP32_001")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["demo"])
+        webhook_url = reverse("myapp:sepay_webhook")
+        self.assertEqual(self.client.post(webhook_url).status_code, 404)
+
+
+class PaymentWireTests(SimpleTestCase):
+    def test_documented_hmac_vectors(self):
+        protocol = Path(__file__).resolve().parents[2] / "MQTT_PAYMENT_PROTOCOL.md"
+        vectors = json.loads(protocol.read_text(encoding="utf-8").split("```json\n", 1)[1].split("```", 1)[0])
+        for vector in vectors:
+            with self.subTest(kind=vector["kind"]):
+                kind, data = vector["kind"], vector["payload"]
+                self.assertEqual(wire.canonical(kind, data).decode("ascii"), vector["canonical"])
+                self.assertEqual(wire.signature(bytes.fromhex(KEY), kind, data), data["signature"])
