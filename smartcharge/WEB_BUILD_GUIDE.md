@@ -112,3 +112,14 @@ Test-NetConnection broker.emqx.io -Port 8883
 ```
 
 Xem [hướng dẫn OTA từ build đến phục hồi](WEB_OTA_GUIDE.md) để cấu hình Secure mode, xác minh trust base và triển khai application .bin.
+
+## Thanh toán VietQR theo trụ
+
+1. Cài dependency và chạy `python manage.py migrate`. Migration 0014 mở rộng mã đơn và thêm trạng thái thanh toán cùng sổ đối soát. Các đơn cũ được giữ trong cơ sở dữ liệu.
+2. Đặt `STATION_PAYMENT_MODE=demo` để mở trang khách hàng tại `/payment/order/`. Demo chỉ hiển thị trụ và mức 10.000đ. MQTT công cộng vẫn dùng cấu hình giám sát hiện có. `off` giữ luồng cũ.
+3. Trước khi dùng `live`, ESP32 phải triển khai [SC-PAYMENT-1](../MQTT_PAYMENT_PROTOCOL.md). Cấu hình broker thanh toán TLS có tài khoản và ACL bằng `STATION_PAYMENT_MQTT_*`, cấp cho mỗi ESP32 và Web cùng một khóa HMAC 32 byte riêng cho trụ. Có thể giữ `MQTT_PUBLIC_TEST_MODE=true` để tiếp tục giám sát qua broker công cộng song song. Nếu giám sát đã dùng broker riêng, có thể để trống hostname thanh toán để dùng lại cấu hình broker riêng hiện có. Cấu hình `STATION_PAYMENT_ROUTES` bằng ánh xạ JSON từ ID logic sang routing ID. Trong quản trị, thêm ChargerDevice theo routing ID và ChargerPort số 1 đang hoạt động. Tiến trình MQTT subscriber phải chạy cùng cấu hình với Web. Các chế độ dùng bộ cài đặt DB hiện có của dự án.
+4. Cấu hình `SEPAY_ACCOUNT_NUMBER`, `STATION_PAYMENT_BANK_BIN` và `SEPAY_WEBHOOK_API_KEY`. Trong SePay, chọn tài khoản liên kết nhận webhook biến động số dư, API Key và JSON cho đường dẫn HTTPS `/api/sepay/webhook/`. Kiểm tra giao dịch đến có `content` chứa nguyên mã ngắn do VietQR sinh ra và `transactionDate` theo giờ Việt Nam. SePay lưu ý QR tĩnh NAPAS tích hợp trong SePay không phát webhook. Xác nhận luồng ngân hàng liên kết bằng môi trường thử nghiệm trước khi bật thanh toán.
+5. Khi subscriber nhận READY có chữ ký, worker tạo QR trong cơ sở dữ liệu. Web và LCD dùng cùng payload. Khi xác nhận đúng 10.000đ, worker gửi START với ID cố định đến đúng trụ và chờ trạng thái có chữ ký. DONE hợp lệ đóng phiên và cho phép phát QR kế tiếp. Với lệnh hết hạn, giao dịch chuyển sai, trùng hoặc muộn, kiểm tra **Station transfers** trong Django Admin và xử lý đối soát. Phiên đã trả tiền mà chưa xác nhận kết quả vẫn giữ trụ để đối soát.
+6. Cài bộ phụ thuộc kiểm thử bằng `python -m pip install -r requirements-dev.txt`, sau đó chạy `python manage.py test`. Bộ kiểm thử dùng ZXing để giải mã ảnh QR Web và so sánh với chuỗi gửi MQTT.
+
+VietQR dùng mã ngắn 22 ký tự trong trường nội dung chuyển khoản. Mã đầy đủ kèm số tiền được lưu trong đơn. Các ngân hàng có thể định dạng lại nội dung giao dịch, nên cần xác nhận trên ngân hàng và tài khoản triển khai cụ thể. [Đặc tả VietQR](https://kiemtrabank.com/documents/QR_Format_T%26C_v1.0_VN_092021.pdf) · [Tích hợp webhook SePay](https://developer.sepay.vn/vi/sepay-webhooks/tich-hop-webhook) · [Giới hạn QR tĩnh NAPAS trên SePay](https://docs.sepay.vn/tich-hop-webhooks.html)

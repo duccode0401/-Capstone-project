@@ -107,6 +107,7 @@ def process_telemetry(data):
         if charging and not settings.MQTT_PUBLIC_TEST_MODE:
             ChargingSession.objects.filter(
                 device=device, port_no=port, status="assigned", mqtt_start_sent_at__isnull=False,
+                paymentorder__session_code__isnull=True,
             ).update(status="charging", updated_at=telemetry.received_at)
     _prune(
         DeviceTelemetry,

@@ -18,7 +18,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from . import views
+from . import station_payment, views
 from .models import ChargerPort, ChargingSession, PaymentOrder
 from .mqtt_config import mqtt_connection
 
@@ -28,13 +28,15 @@ logger = logging.getLogger(__name__)
 
 
 def _checkout_enabled():
-    return (not settings.MQTT_PUBLIC_TEST_MODE
+    return (settings.STATION_PAYMENT_MODE == "off" and not settings.MQTT_PUBLIC_TEST_MODE
             and bool(settings.SEPAY_WEBHOOK_API_KEY and settings.SEPAY_BANK
                      and settings.SEPAY_ACCOUNT_NUMBER))
 
 
 @require_http_methods(["GET", "POST"])
 def payment_order(request):
+    if settings.STATION_PAYMENT_MODE != "off":
+        return station_payment.checkout(request)
     if not _checkout_enabled():
         return HttpResponseNotFound()
     try:
@@ -78,7 +80,7 @@ def payment_order_status(request, code):
 @csrf_exempt
 @require_POST
 def webhook(request):
-    if not _checkout_enabled():
+    if not (_checkout_enabled() or station_payment.live()):
         return HttpResponseNotFound()
     expected = "Apikey " + settings.SEPAY_WEBHOOK_API_KEY
     supplied = request.headers.get("Authorization", "")
@@ -90,6 +92,11 @@ def webhook(request):
         event = json.loads(request.body)
         if not isinstance(event, dict):
             raise ValueError
+        if station_payment.live():
+            try:
+                return station_payment.reconcile(event, timezone.now())
+            except DatabaseError:
+                return JsonResponse({"success": False}, status=503)
         code = event.get("code")
         tx_id = event.get("id")
         amount = event.get("transferAmount")
@@ -136,7 +143,8 @@ def dispatch_paid_orders():
         status__in=views.ACTIVE_STATUSES,
     ).exclude(pk=OuterRef("pk"))
     sessions = ChargingSession.objects.filter(
-        paymentorder__isnull=False, status__in=("paid", "waiting", "assigned"),
+        paymentorder__isnull=False, paymentorder__session_code__isnull=True,
+        status__in=("paid", "waiting", "assigned"),
         mqtt_start_sent_at__isnull=True, paymentorder__port__is_active=True,
     ).filter(~Exists(busy_port)).order_by("created_at", "pk")
     for session in sessions[:20]:

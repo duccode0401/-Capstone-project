@@ -182,7 +182,7 @@ def create_session_after_payment(amount_vnd: int, sepay_transaction_id):
 
 def publish_start_once(session: ChargingSession):
     """Gửi START tối đa một lần sau khi session đã được gán hợp lệ."""
-    if settings.MQTT_PUBLIC_TEST_MODE:
+    if settings.STATION_PAYMENT_MODE != "off" or settings.MQTT_PUBLIC_TEST_MODE:
         return False
     connection = mqtt_connection()
     with transaction.atomic():
@@ -233,6 +233,8 @@ SEPAY_API_URL = "https://my.sepay.vn/userapi/transactions/list"
 
 
 def payment_view(request):
+    if settings.STATION_PAYMENT_MODE != "off":
+        return redirect("myapp:payment_order")
     if settings.MQTT_PUBLIC_TEST_MODE:
         return redirect("myapp:devices_dashboard")
     if settings.SEPAY_WEBHOOK_API_KEY:
@@ -245,7 +247,8 @@ def payment_baseline(request):
     Lấy 'mốc' giao dịch mới nhất hiện có cho số tiền đó.
     Frontend sẽ dùng baseline_id này để chỉ check giao dịch mới hơn.
     """
-    if settings.MQTT_PUBLIC_TEST_MODE or settings.SEPAY_WEBHOOK_API_KEY:
+    if (settings.STATION_PAYMENT_MODE != "off" or settings.MQTT_PUBLIC_TEST_MODE
+            or settings.SEPAY_WEBHOOK_API_KEY):
         return JsonResponse({"error": "Amount-only payment polling is disabled."}, status=403)
     try:
         amount = float(request.GET.get("amount", "0"))
@@ -294,7 +297,8 @@ def check_payment(request):
         } hoặc null
     }
     """
-    if settings.MQTT_PUBLIC_TEST_MODE or settings.SEPAY_WEBHOOK_API_KEY:
+    if (settings.STATION_PAYMENT_MODE != "off" or settings.MQTT_PUBLIC_TEST_MODE
+            or settings.SEPAY_WEBHOOK_API_KEY):
         return JsonResponse({"error": "Amount-only payment polling is disabled."}, status=403)
     try:
         # luôn ép về int VND cho chắc

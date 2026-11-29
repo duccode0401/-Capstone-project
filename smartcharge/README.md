@@ -56,3 +56,7 @@ python manage.py mqtt_health --ping
 ```
 
 WhiteNoise serves collected CSS/JavaScript when `DEBUG=false`. Subscriber reconnect delay is exponential from 1 to 30 seconds. MQTT audit payloads retain only validated measurements/status fields and redact free-form messages.
+
+## Per-station VietQR checkout
+
+Open `/payment/order/` to view configured stations and their 10,000 VND price. The example environment uses `STATION_PAYMENT_MODE=demo`, which shows the checkout without payment or relay traffic. The `live` mode requires private MQTT with TLS and ACLs, matching ESP32 firmware, and SePay. Public monitoring uses its existing broker and topics. See [setup and testing](WEB_BUILD_GUIDE.md#thanh-toán-vietqr-theo-trụ) and the [shared MQTT payment contract](../MQTT_PAYMENT_PROTOCOL.md).

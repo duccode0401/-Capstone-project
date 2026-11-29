@@ -110,6 +110,7 @@ class ChargerPort(models.Model):
     device = models.ForeignKey(ChargerDevice, on_delete=models.CASCADE)
     port_no = models.PositiveSmallIntegerField()
     is_active = models.BooleanField(default=True)
+    payment_state = models.JSONField(default=dict, blank=True)
 
     class Meta:
         unique_together = ("device", "port_no")
@@ -121,13 +122,33 @@ class ChargerPort(models.Model):
 
 
 class PaymentOrder(models.Model):
-    code = models.CharField(max_length=20, unique=True)
+    code = models.CharField(max_length=32, unique=True)
+    session_code = models.CharField(max_length=8, unique=True, null=True, blank=True)
+    station_active = models.BooleanField(default=False)
+    qr_command = models.JSONField(default=dict, blank=True, editable=False)
+    start_command = models.JSONField(default=dict, blank=True, editable=False)
+    command_ack = models.CharField(max_length=8, blank=True, editable=False)
     port = models.ForeignKey(ChargerPort, on_delete=models.PROTECT)
     amount_vnd = models.PositiveIntegerField()
     expires_at = models.DateTimeField()
     session = models.OneToOneField(
         ChargingSession, null=True, blank=True, on_delete=models.PROTECT,
     )
+
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("port",), condition=Q(station_active=True),
+                                    name="unique_active_station_payment"),
+        ]
+
+
+class StationTransfer(models.Model):
+    transaction_id = models.PositiveBigIntegerField(unique=True)
+    order = models.ForeignKey(PaymentOrder, null=True, blank=True, on_delete=models.PROTECT)
+    amount_vnd = models.PositiveBigIntegerField()
+    result = models.CharField(max_length=24)
+    received_at = models.DateTimeField(auto_now_add=True)
 
 
 class FirmwareArtifact(models.Model):

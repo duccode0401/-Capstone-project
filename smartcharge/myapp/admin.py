@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import ChargerDevice, ChargerPort, ChargingSession
+from .models import ChargerDevice, ChargerPort, ChargingSession, StationTransfer
 
 admin.site.site_header = "Quản trị SmartCharge"
 admin.site.site_title = "SmartCharge Administration"
@@ -28,3 +28,20 @@ class ChargingSessionAdmin(admin.ModelAdmin):
     ordering = ("-created_at",)
 
 
+
+
+@admin.register(StationTransfer)
+class StationTransferAdmin(admin.ModelAdmin):
+    list_display = ("transaction_id", "order", "amount_vnd", "result", "received_at")
+    list_filter = ("result",)
+    search_fields = ("=transaction_id", "order__code")
+    readonly_fields = ("transaction_id", "order", "amount_vnd", "result", "received_at")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

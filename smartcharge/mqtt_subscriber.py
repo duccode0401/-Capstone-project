@@ -21,6 +21,7 @@ from myapp.models import ChargerDevice, ChargingSession
 from myapp.mqtt_config import mqtt_connection, public_test_heartbeat_topic, public_test_topics
 from myapp.mqtt_ingestion import cleanup, ingest, on_publish
 from myapp.sepay import dispatch_paid_orders
+from myapp import station_payment
 
 
 MQTT_TOPIC_STATUS = "iot/charge_station/v1/status"
@@ -86,6 +87,7 @@ def mark_session_done(device_id, port_no):
                 port_no=port_no,
                 status__in=ACTIVE_STATUSES,
             )
+            .filter(paymentorder__session_code__isnull=True)
             .order_by("-created_at", "-id")[:2]
         )
         now = timezone.now()
@@ -205,6 +207,31 @@ def on_message(client, userdata, msg):
         close_old_connections()
 
 
+def on_payment_connect(client, userdata, flags, reason_code, properties):
+    if reason_code == 0:
+        topics = station_payment.subscriptions()
+        if topics:
+            client.subscribe(topics)
+    else:
+        logger.warning("Payment MQTT connection failed: reason=%s", reason_code)
+
+
+def on_payment_message(client, userdata, msg):
+    if (msg.topic not in dict(station_payment.subscriptions())
+            or getattr(msg, "retain", False) is True or len(msg.payload) > MAX_PAYLOAD_BYTES):
+        return
+    try:
+        data = json.loads(msg.payload.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError):
+        return
+    if isinstance(data, dict):
+        close_old_connections()
+        try:
+            station_payment.receive(client, msg.topic, data)
+        finally:
+            close_old_connections()
+
+
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -214,29 +241,47 @@ def _unique_object(pairs):
     return result
 
 
-def _timeout_worker():
+def _timeout_worker(payment_client):
+    next_maintenance = 0
     while True:
+        close_old_connections()
         try:
-            close_old_connections()
-            cleanup()
-        except DatabaseError:
-            logger.warning("MQTT retention cleanup failed")
-        finally:
-            close_old_connections()
-        if settings.MQTT_PUBLIC_TEST_MODE:
-            time.sleep(30)
-            continue
-        try:
-            dispatch_paid_orders()
+            if time.monotonic() >= next_maintenance:
+                next_maintenance = time.monotonic() + 30
+                cleanup()
+                if not settings.MQTT_PUBLIC_TEST_MODE:
+                    dispatch_paid_orders()
+            if payment_client is not None:
+                station_payment.pump(payment_client)
         except (DatabaseError, ValidationError):
-            logger.warning("Could not dispatch verified SePay orders.")
+            logger.warning("MQTT maintenance deferred")
         finally:
             close_old_connections()
-        time.sleep(30)
+        time.sleep(5 if payment_client is not None else 30)
 
 
 def on_connect_fail(client, userdata):
     logger.warning("[MQTT] TCP/TLS connection failed. Check broker hostname, Internet and CA settings.")
+
+
+def start_payment_mqtt():
+    if not station_payment.subscriptions():
+        return None
+    try:
+        config = station_payment.mqtt_connection()
+    except (OSError, ValueError):
+        logger.error("Payment MQTT TLS configuration is invalid")
+        return None
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="smartcharge-payment-backend")
+    client.username_pw_set(config["username"], config["password"])
+    client.tls_set_context(config["tls"])
+    client.max_queued_messages_set(256)
+    client.on_connect = on_payment_connect
+    client.on_message = on_payment_message
+    client.reconnect_delay_set(min_delay=1, max_delay=30)
+    client.connect_async(config["hostname"], config["port"], keepalive=60)
+    client.loop_start()
+    return client
 
 
 def start_mqtt_subscriber():
@@ -260,12 +305,19 @@ def start_mqtt_subscriber():
     client.tls_set_context(config["tls"])
     client.reconnect_delay_set(min_delay=1, max_delay=30)
     client.connect_async(config["hostname"], config["port"], keepalive=60)
-    threading.Thread(target=_timeout_worker, name="subscriber-maintenance", daemon=True).start()
+    payment_client = start_payment_mqtt()
+    threading.Thread(target=_timeout_worker, args=(payment_client,), name="subscriber-maintenance",
+                     daemon=True).start()
     logger.info(
         "Starting one standalone MQTT subscriber %s:%s (never run inside Django workers)",
         config["hostname"], config["port"],
     )
-    client.loop_forever(retry_first_connection=True)
+    try:
+        client.loop_forever(retry_first_connection=True)
+    finally:
+        if payment_client is not None:
+            payment_client.disconnect()
+            payment_client.loop_stop()
 
 
 if __name__ == "__main__":

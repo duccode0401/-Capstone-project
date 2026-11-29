@@ -156,6 +156,14 @@ MQTT_CA_FILE = os.environ.get("MQTT_CA_FILE", "").strip()
 SEPAY_WEBHOOK_API_KEY = os.environ.get("SEPAY_WEBHOOK_API_KEY", "")
 SEPAY_ACCOUNT_NUMBER = os.environ.get("SEPAY_ACCOUNT_NUMBER", "")
 SEPAY_BANK = os.environ.get("SEPAY_BANK", "")
+STATION_PAYMENT_MODE = os.environ.get("STATION_PAYMENT_MODE", "off").strip().lower()
+STATION_PAYMENT_ROUTES = os.environ.get("STATION_PAYMENT_ROUTES", "{}")
+STATION_PAYMENT_BANK_BIN = os.environ.get("STATION_PAYMENT_BANK_BIN", "").strip()
+STATION_PAYMENT_MQTT_BROKER = os.environ.get("STATION_PAYMENT_MQTT_BROKER", "").strip()
+STATION_PAYMENT_MQTT_PORT = int(os.environ.get("STATION_PAYMENT_MQTT_PORT", "8883"))
+STATION_PAYMENT_MQTT_USERNAME = os.environ.get("STATION_PAYMENT_MQTT_USERNAME", "")
+STATION_PAYMENT_MQTT_PASSWORD = os.environ.get("STATION_PAYMENT_MQTT_PASSWORD", "")
+STATION_PAYMENT_MQTT_CA_FILE = os.environ.get("STATION_PAYMENT_MQTT_CA_FILE", "").strip()
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
