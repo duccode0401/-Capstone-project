@@ -360,6 +360,9 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
                 clear_session();
             }
         }
+        if (expires == last_binding && assigned == (binding_flag == 1)) {
+            send_ack(client, "station", id, true);
+        }
     } else if (!qr && !start) {
         if ((journal.phase == DONE || journal.phase == ABORTED) && report_kind &&
             !strcmp(status, "SUCCESS") && !strcmp(reference, report_id) &&
@@ -368,7 +371,8 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
         }
     } else if (command_seq == journal.web_seq && !strcmp(id, journal.message_id) &&
                same_hex(signature, journal.signature)) {
-        bool accepted = start ? journal.phase == CHARGING || journal.phase == DONE : journal.phase == QR;
+        bool accepted = start ? journal.phase == CHARGING || journal.phase == DONE
+                              : assigned && journal.phase == QR;
         send_ack(client, kind, id, accepted);
     } else if (command_seq > journal.web_seq && assigned && last_binding > now && safe_meter(meter)) {
         bool can_start = start && journal.phase == QR && journal.qr_expiry > now &&
@@ -490,6 +494,9 @@ void station_payment_tick(esp_mqtt_client_handle_t client, const power_meter_t *
                 finish(DONE);
             }
         }
+    }
+    if (was_online != connected) {
+        display_set_server_connected(connected);
     }
     if (!connected) {
         was_online = false;

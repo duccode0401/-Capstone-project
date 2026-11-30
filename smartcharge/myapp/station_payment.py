@@ -31,7 +31,8 @@ from .mqtt_config import PUBLIC_BROKER_HOSTS
 
 AMOUNT = 10000
 STATION_ID = re.compile(r"(?:ESP32_[0-9]{3}|ESP_[0-9]{4})")
-REQUIRED_FIRMWARE = "2.10"
+MINIMUM_FIRMWARE = "2.1"
+BINDING_SECONDS = 20
 ORDER_LIFETIME = timedelta(minutes=10)
 MEMO = re.compile(r"(?<![A-Z0-9_])ESP[0-9]{3}_10000_[0-9]{8}_[A-F0-9]{8}(?![A-Z0-9_])")
 CURRENT_MEMO = re.compile(r"(?<![A-Z0-9_])(?:ESP32_[0-9]{3}|ESP[0-9]{4})_10000_[A-F0-9]{8}(?![A-Z0-9_])")
@@ -147,10 +148,29 @@ def _reported_firmware(device):
     ).first() or device.running_version
 
 
+def _supported_firmware(device):
+    reported = _reported_firmware(device)
+    if not isinstance(reported, str):
+        return False
+    version = re.fullmatch(r"([0-9]{1,9}(?:\.[0-9]{1,9}){1,3})(-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?",
+                           reported)
+    if not version:
+        return False
+    parts = tuple(map(int, version[1].split(".")))
+    minimum = tuple(map(int, MINIMUM_FIRMWARE.split(".")))
+    return parts[:2] >= minimum and (not version[2] or parts > minimum + (0,) * (len(parts) - 2))
+
+
 def _available(device, now):
-    return (device_is_online(device, now)
-            and _reported_firmware(device) == REQUIRED_FIRMWARE
-            and ChargingStation.objects.filter(device=device, charging_enabled=True).exists())
+    return device_is_online(device, now) and _supported_firmware(device)
+
+
+def _binding_confirmed(port, now):
+    state = port.payment_state
+    return (state.get("binding_confirmed_until", 0) > int(now.timestamp())
+            and ChargingStation.objects.filter(
+                pk=state.get("binding_station_id"), device_id=port.device_id, charging_enabled=True,
+            ).exists())
 
 
 def _payable_qr(order):
@@ -164,7 +184,7 @@ def _busy(device):
 
 
 def _ready(port, now):
-    return (device_is_online(port.device, now) and _fresh(port, now)
+    return (_binding_confirmed(port, now) and device_is_online(port.device, now) and _fresh(port, now)
             and port.payment_state.get("status") in {"READY", "QR_DISPLAYED"})
 
 
@@ -237,13 +257,38 @@ def _publish_pending(client, port_id, now):
     client.publish(f"{wire.PREFIX}/{routing}/{kind}", json.dumps(data), qos=1, retain=False)
 
 
+@transaction.atomic
+def _station_binding(routing, logical, key, now):
+    station = ChargingStation.objects.filter(
+        device__device_id=routing, charging_enabled=True,
+    ).first()
+    expires = int(now.timestamp()) + BINDING_SECONDS
+    data = wire.signed(key, "station", routing, logical, assigned=int(station is not None), expires_at=expires)
+    if station:
+        port, _ = ChargerPort.objects.select_for_update().get_or_create(device_id=station.device_id, port_no=1)
+    else:
+        port = ports().select_for_update().filter(device__device_id=routing).first()
+    if port:
+        state = port.payment_state
+        station_id = station.pk if station else None
+        previous_station_id = state.get("binding_station_id")
+        if previous_station_id != station_id:
+            state.update(binding_confirmed_until=0, seen=0, status="")
+            if previous_station_id is not None:
+                PaymentOrder.objects.filter(
+                    port=port, station_active=True, session__isnull=True,
+                ).update(station_active=False)
+        state.update(binding_station_id=station_id,
+                     binding_message_id=data["message_id"], binding_expires_at=expires)
+        port.save(update_fields=["payment_state"])
+    return data
+
+
 def publish_station_bindings(client, now):
-    assigned = set(ChargingStation.objects.filter(charging_enabled=True).values_list("device__device_id", flat=True))
     for routing, logical in routes().items():
         key = device_key(logical)
         if key:
-            data = wire.signed(key, "station", routing, logical,
-                               assigned=int(routing in assigned), expires_at=int(now.timestamp()) + 20)
+            data = _station_binding(routing, logical, key, now)
             client.publish(f"{wire.PREFIX}/{routing}/station", json.dumps(data), qos=1, retain=False)
 
 
@@ -312,7 +357,7 @@ def _state(port, order, data, kind, now):
 def _apply(routing, kind, data, now):
     port = ports().select_for_update().filter(device__device_id=routing).first()
     if port is None:
-        station = ChargingStation.objects.filter(device__device_id=routing).first()
+        station = ChargingStation.objects.filter(device__device_id=routing, charging_enabled=True).first()
         if station is None or kind not in {"state", "sync"} or data["status"] != "READY":
             return
         port, _ = ChargerPort.objects.select_for_update().get_or_create(device_id=station.device_id, port_no=1)
@@ -320,6 +365,16 @@ def _apply(routing, kind, data, now):
             return
     order = _active(port)
     if kind == "ack":
+        if data["acked_type"] == "station":
+            state = port.payment_state
+            if (data["status"] == "SUCCESS" and data["acked_message_id"] == state.get("binding_message_id")
+                    and state.get("binding_expires_at", 0) > int(now.timestamp())
+                    and ChargingStation.objects.filter(
+                        pk=state.get("binding_station_id"), device_id=port.device_id, charging_enabled=True,
+                    ).exists()):
+                state["binding_confirmed_until"] = state["binding_expires_at"]
+                port.save(update_fields=["payment_state"])
+            return
         if not order:
             return
         expected = "start" if order.session_id else "qr"
@@ -453,8 +508,8 @@ def _selected_station(station, configured, now, requested_session=None):
     if not device_is_online(device, now):
         result["status"] = "Thiết bị đang offline"
         return result
-    if _reported_firmware(device) != REQUIRED_FIRMWARE:
-        result["status"] = f"Thiết bị cần firmware {REQUIRED_FIRMWARE}"
+    if not _supported_firmware(device):
+        result["status"] = f"Thiết bị cần firmware {MINIMUM_FIRMWARE} trở lên"
         return result
     logical = configured.get(device.device_id)
     if not live() or not device_key(logical):
@@ -463,6 +518,9 @@ def _selected_station(station, configured, now, requested_session=None):
     if port is None:
         return result
     order = _active(port)
+    if not _binding_confirmed(port, now) and not (order and order.session_id):
+        result["status"] = "Đang chờ thiết bị xác nhận gán trụ"
+        return result
     if order and order.session_id:
         if order.session.status == "charging":
             result["status"] = "Đang sạc"

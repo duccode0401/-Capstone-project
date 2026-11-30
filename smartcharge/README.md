@@ -59,4 +59,4 @@ WhiteNoise serves collected CSS/JavaScript when `DEBUG=false`. Subscriber reconn
 
 ## Per-station VietQR checkout
 
-Open `/payment/order/` to select a station enabled in Django Admin. Customers can request a 10,000 VND QR when the station's device is online, reports firmware 2.10, and sends a signed READY state. Demo mode shows the station list and status. Live mode requires private MQTT, compatible firmware and SePay. See the [setup and testing guide](WEB_BUILD_GUIDE.md#thanh-toán-vietqr-theo-trụ) and [MQTT payment contract](../MQTT_PAYMENT_PROTOCOL.md).
+Open `/payment/order/` to select a station enabled in Django Admin. Customers can request a 10,000 VND QR when the station's device is online, reports firmware 2.1 or later, acknowledges the station assignment, and sends a signed READY state. Demo mode shows the station list and status. Live mode requires private MQTT, compatible firmware and SePay. See the [setup and testing guide](WEB_BUILD_GUIDE.md#thanh-toán-vietqr-theo-trụ) and [MQTT payment contract](../MQTT_PAYMENT_PROTOCOL.md).

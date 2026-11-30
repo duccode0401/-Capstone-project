@@ -17,3 +17,4 @@ void charge_test_screen_set_done(void);
 void charge_test_screen_set_wifi(bool connected);
 void charge_test_screen_set_station(const char *code);
 bool charge_test_screen_set_qr(const char *payload);
+void charge_test_screen_set_server_connected(bool connected);

@@ -17,6 +17,7 @@ static lv_obj_t *qr;
 static lv_obj_t *energy_label;
 static char station_code[16];
 static bool wifi_connected;
+static bool server_connected;
 
 static lv_obj_t *make_label(lv_obj_t *parent, const char *text, const lv_font_t *font,
                             lv_color_t color, lv_align_t align, int x, int y)
@@ -134,7 +135,12 @@ void charge_test_screen_set_station(const char *code)
     lv_label_set_text_fmt(station_label, "LIVE  %s", station_code);
     lv_label_set_text_fmt(qr_label, "%s%s10,000 VND", station_code, *station_code ? "  |  " : "");
     if (lv_obj_has_flag(qr_frame, LV_OBJ_FLAG_HIDDEN)) {
-        const char *waiting = wifi_connected ? "Waiting for station assignment" : "Wi-Fi setup in ESP-IDF menuconfig";
+        const char *waiting = "Wi-Fi setup in ESP-IDF menuconfig";
+        if (server_connected) {
+            waiting = "Chua tao tru sac tren web";
+        } else if (wifi_connected) {
+            waiting = "Connecting to server";
+        }
         lv_label_set_text(qr_status, *station_code ? "Preparing VietQR" : waiting);
     }
 }
@@ -209,4 +215,10 @@ void charge_test_screen_set_wifi(bool connected)
     lv_label_set_text(wifi_label, connected ? "WIFI ON" : "WIFI OFF");
     lv_obj_set_style_text_color(wifi_label,
         connected ? lv_color_hex(0x72F0B8) : lv_color_hex(0xFFD166), 0);
+}
+
+void charge_test_screen_set_server_connected(bool connected)
+{
+    server_connected = connected;
+    charge_test_screen_set_station(station_code);
 }

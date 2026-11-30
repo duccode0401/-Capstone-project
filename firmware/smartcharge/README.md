@@ -1,7 +1,7 @@
 # SmartCharge ESP32 firmware 2.10
 
 LCD ILI9341 320×240. Sau khi Wi-Fi và MQTT kết nối, ESP báo heartbeat. Web gửi
-gán trụ qua MQTT đã ký. LCD hiện mã thiết bị và VietQR 10.000đ; web dùng cùng
+gán trụ qua MQTT đã ký. ESP xác nhận gán trụ để web tạo VietQR. Khi đã kết nối MQTT và chưa nhận gán trụ, LCD hiện `Chua tao tru sac tren web`. Khi đã gán, LCD hiện mã thiết bị và VietQR 10.000đ; web dùng cùng
 payload sau khi ESP báo `QR_DISPLAYED`. Khi nhận lệnh START đúng phiên, LCD
 chuyển sang Live Monitor với mã thiết bị, điện áp, dòng điện, công suất và Wh.
 Kết thúc phiên, ESP tắt relay, báo DONE và trở về trang thanh toán sau khi web xác nhận.

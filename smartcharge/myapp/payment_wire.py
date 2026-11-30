@@ -54,7 +54,7 @@ def verified(key, kind, data, routing, logical, now):
     if kind == "ack":
         if (not isinstance(data["acked_message_id"], str)
                 or not MESSAGE_ID.fullmatch(data["acked_message_id"])
-                or data["acked_type"] not in ("qr", "start")
+                or data["acked_type"] not in ("station", "qr", "start")
                 or data["status"] not in ("SUCCESS", "FAILED")):
             return False
     else:

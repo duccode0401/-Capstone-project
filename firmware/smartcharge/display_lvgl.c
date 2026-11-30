@@ -269,3 +269,10 @@ bool display_show_vietqr(const char *payload)
     _lock_release(&lvgl_api_lock);
     return shown;
 }
+
+void display_set_server_connected(bool connected)
+{
+    _lock_acquire(&lvgl_api_lock);
+    charge_test_screen_set_server_connected(connected);
+    _lock_release(&lvgl_api_lock);
+}

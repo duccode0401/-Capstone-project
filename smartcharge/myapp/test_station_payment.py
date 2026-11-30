@@ -20,7 +20,7 @@ from mqtt_subscriber import mark_session_done, on_payment_message
 
 from . import payment_wire as wire
 from .models import ChargerDevice, ChargerPort, ChargingStation, PaymentOrder, StationTransfer
-from .station_payment import VIETNAM, prepare_order, pump
+from .station_payment import VIETNAM, prepare_order, publish_station_bindings, pump
 
 KEY = "01" * 32
 KEYS = {"ESP_0001": KEY, "ESP32_002": "02" * 32}
@@ -56,7 +56,21 @@ class StationPaymentTests(TransactionTestCase):
             topic=f"{wire.PREFIX}/{alias}/{kind}", retain=False, payload=json.dumps(payload).encode(),
         ))
 
-    def state(self, alias, seq, status="READY", session="", kind="state", **fields):
+    def confirm_binding(self, binding):
+        alias = binding["device"]
+        logical = binding["logical_device"]
+        self.receive(alias, "ack", wire.signed(
+            bytes.fromhex(KEYS[logical]), "ack", alias, logical,
+            acked_message_id=binding["message_id"], acked_type="station", status="SUCCESS",
+        ))
+
+    def state(self, alias, seq, status="READY", session="", kind="state", confirm=True, **fields):
+        if confirm and alias not in self.port_ids:
+            broker = Mock()
+            publish_station_bindings(broker, timezone.now())
+            binding = next(json.loads(call.args[1]) for call in broker.publish.call_args_list
+                           if call.args[0] == f"{wire.PREFIX}/{alias}/station")
+            self.confirm_binding(binding)
         logical = next(logical for logical, route in ROUTES.items() if route == alias)
         payload = wire.signed(
             bytes.fromhex(KEYS[logical]), kind, alias, logical,
@@ -126,7 +140,7 @@ class StationPaymentTests(TransactionTestCase):
         self.assertIsNone(response.context["selected"]["qr"])
 
     def test_worker_signs_binding_and_issues_lcd_order_without_web_click(self):
-        self.state("alias-1", 1)
+        self.state("alias-1", 1, confirm=False)
         self.mqtt.reset_mock()
         pump(self.mqtt, auto_issue=True, send_bindings=True)
         published = {call.args[0]: json.loads(call.args[1]) for call in self.mqtt.publish.call_args_list}
@@ -134,6 +148,15 @@ class StationPaymentTests(TransactionTestCase):
         self.assertEqual(binding["logical_device"], "ESP_0001")
         self.assertEqual(binding["assigned"], 1)
         self.assertEqual(binding["signature"], wire.signature(bytes.fromhex(KEY), "station", binding))
+        self.assertNotIn(f"{wire.PREFIX}/alias-1/qr", published)
+        self.assertNotIn("pay=", self.click_pay().url)
+        self.assertFalse(PaymentOrder.objects.exists())
+        self.assertContains(self.checkout("ESP_0001"), "Đang chờ thiết bị xác nhận gán trụ")
+        self.confirm_binding(binding)
+        self.state("alias-1", 2, confirm=False)
+        self.mqtt.reset_mock()
+        pump(self.mqtt, auto_issue=True)
+        published = {call.args[0]: json.loads(call.args[1]) for call in self.mqtt.publish.call_args_list}
         self.assertEqual(published[f"{wire.PREFIX}/alias-1/qr"], self.order().qr_command)
         response = self.client.get(reverse("myapp:payment_order"),
                                    {"station": self.stations["ESP_0001"].pk})
@@ -146,6 +169,9 @@ class StationPaymentTests(TransactionTestCase):
         published = {call.args[0]: json.loads(call.args[1]) for call in self.mqtt.publish.call_args_list}
         self.assertEqual(published[f"{wire.PREFIX}/alias-1/station"]["assigned"], 0)
         self.assertNotIn(f"{wire.PREFIX}/alias-1/qr", published)
+        self.confirm_binding(published[f"{wire.PREFIX}/alias-1/station"])
+        self.assertFalse(PaymentOrder.objects.filter(station_active=True).exists())
+        self.assertIsNone(self.checkout("ESP_0001").context["selected"])
 
     def test_separate_stations_and_identical_mqtt_and_web_qr(self):
         self.state("alias-1", 1)
@@ -345,19 +371,24 @@ class StationPaymentTests(TransactionTestCase):
         self.assertFalse(self.mqtt.publish.called)
         self.assertEqual(PaymentOrder.objects.count(), 0)
 
-    def test_qr_requires_payment_click_and_matching_firmware(self):
+    def test_qr_requires_payment_click_and_minimum_firmware(self):
         self.state("alias-1", 1)
         station = self.stations["ESP_0001"]
         response = self.client.get(reverse("myapp:payment_order"), {"station": station.pk})
         self.assertTrue(response.context["selected"]["can_pay"])
         self.assertIsNone(response.context["selected"]["qr"])
 
-        ChargerDevice.objects.filter(pk=station.device_id).update(mqtt_health={"firmware_version": "2.9"})
-        self.click_pay()
-        self.assertEqual(PaymentOrder.objects.count(), 0)
-        self.assertContains(self.checkout("ESP_0001"), "Thiết bị cần firmware 2.10")
+        for version in ("1.99", "2.0.9", "2.1-rc.1"):
+            with self.subTest(version=version):
+                ChargerDevice.objects.filter(pk=station.device_id).update(mqtt_health={"firmware_version": version})
+                self.click_pay()
+                self.assertEqual(PaymentOrder.objects.count(), 0)
+                self.assertContains(self.checkout("ESP_0001"), "Thiết bị cần firmware 2.1 trở lên")
 
-        ChargerDevice.objects.filter(pk=station.device_id).update(mqtt_health={"firmware_version": "2.10"})
+        for version in ("2.1", "2.1.0", "2.10", "3.0"):
+            with self.subTest(version=version):
+                ChargerDevice.objects.filter(pk=station.device_id).update(mqtt_health={"firmware_version": version})
+                self.assertTrue(self.checkout("ESP_0001").context["selected"]["can_pay"])
         response = self.click_pay()
         self.assertIn(f"pay={self.order().session_code}", response.url)
         self.assertLessEqual(len(self.order().code), wire.VIETQR_MEMO_LIMIT)
