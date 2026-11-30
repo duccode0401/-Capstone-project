@@ -272,8 +272,9 @@ def start_payment_mqtt():
     except (OSError, ValueError):
         logger.error("Payment MQTT TLS configuration is invalid")
         return None
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="smartcharge-payment-backend")
-    client.username_pw_set(config["username"], config["password"])
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="" if not config["username"] else "smartcharge-payment-backend")
+    if config["username"]:
+        client.username_pw_set(config["username"], config["password"])
     client.tls_set_context(config["tls"])
     client.max_queued_messages_set(256)
     client.on_connect = on_payment_connect

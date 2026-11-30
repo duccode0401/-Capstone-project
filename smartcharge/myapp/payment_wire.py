@@ -5,6 +5,7 @@ import hmac
 import re
 import secrets
 
+from .device_identity import version_parts
 from .mqtt_ingestion import MESSAGE_ID
 
 PREFIX = "iot/charge_station/v1/payment"
@@ -23,8 +24,15 @@ VIETQR_MEMO_LIMIT = 25
 ENERGY = re.compile(r"(?:0|[1-9][0-9]{0,8})\.[0-9]{3}")
 
 
+def _fields(kind, payload):
+    fields = (*COMMON, *FIELDS[kind])
+    if kind == "ack" and payload.get("acked_type") == "station" and "firmware_version" in payload:
+        fields += ("firmware_version",)
+    return fields
+
+
 def canonical(kind, payload):
-    values = (str(payload[field]) for field in (*COMMON, *FIELDS[kind]))
+    values = (str(payload[field]) for field in _fields(kind, payload))
     return "\n".join(("SC-PAYMENT-1", kind, *values)).encode("ascii")
 
 
@@ -43,7 +51,7 @@ def signed(key, kind, routing, logical, *, wire_id=None, **fields):
 
 
 def verified(key, kind, data, routing, logical, now):
-    if set(data) != {*COMMON, *FIELDS[kind], "signature"}:
+    if set(data) != {*_fields(kind, data), "signature"}:
         return False
     if (type(data["protocol_version"]) is not int or data["protocol_version"] != 2
             or data["device"] != routing or data["logical_device"] != logical
@@ -55,7 +63,8 @@ def verified(key, kind, data, routing, logical, now):
         if (not isinstance(data["acked_message_id"], str)
                 or not MESSAGE_ID.fullmatch(data["acked_message_id"])
                 or data["acked_type"] not in ("station", "qr", "start")
-                or data["status"] not in ("SUCCESS", "FAILED")):
+                or data["status"] not in ("SUCCESS", "FAILED")
+                or ("firmware_version" in data and not version_parts(data["firmware_version"]))):
             return False
     else:
         status = data["status"]

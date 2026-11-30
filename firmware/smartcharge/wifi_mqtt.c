@@ -172,15 +172,21 @@ void mqtt_app_start(void)
         return;
     }
 
+#ifndef CONFIG_SC_MQTT_PUBLIC
     if (strncmp(CONFIG_SC_MQTT_URI, "mqtts://", 8) != 0 ||
         !CONFIG_SC_MQTT_USER[0] || !CONFIG_SC_MQTT_PASSWORD[0]) {
         ESP_LOGW(MQTT_TAG, "Configure private MQTT TLS and device credentials");
         return;
     }
+#endif
     const esp_mqtt_client_config_t mqtt_cfg = {
+#ifdef CONFIG_SC_MQTT_PUBLIC
+        .broker.address.uri = "mqtts://broker.emqx.io:8883",
+#else
         .broker.address.uri = CONFIG_SC_MQTT_URI,
         .credentials.username = CONFIG_SC_MQTT_USER,
         .credentials.authentication.password = CONFIG_SC_MQTT_PASSWORD,
+#endif
         .buffer.size = 2048,
         .broker.verification.crt_bundle_attach = esp_crt_bundle_attach,
     };

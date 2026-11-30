@@ -363,13 +363,51 @@ class StationPaymentTests(TransactionTestCase):
         pump(self.mqtt)
         self.assertTrue(self.order().qr_command)
 
-    @override_settings(MQTT_PUBLIC_TEST_MODE=True, MQTT_BROKER="broker.emqx.io",
-                       STATION_PAYMENT_MQTT_BROKER="")
-    def test_public_broker_cannot_be_used_for_live_payment(self):
-        self.state("alias-1", 1)
+    @override_settings(
+        MQTT_PUBLIC_TEST_MODE=True, MQTT_BROKER="broker.emqx.io", MQTT_PORT=8883,
+        MQTT_PUBLIC_TEST_DEVICE="SC_TEST_0123456789abcdef", MQTT_PUBLIC_TEST_LOGICAL_DEVICE="ESP_0001",
+        MQTT_PUBLIC_TEST_EXTRA_DEVICES="{}", STATION_PAYMENT_MQTT_BROKER="",
+    )
+    def test_public_broker_issues_qr_and_start_for_signed_provisioned_device(self):
+        from .station_payment import mqtt_connection, subscriptions
+
+        routing, logical = "SC_TEST_0123456789abcdef", "ESP_0001"
+        device = ChargerDevice.objects.create(device_id=routing, last_heartbeat_at=timezone.now())
+        station = self.stations[logical]
+        station.device = device
+        station.save()
+        config = mqtt_connection()
+        self.assertEqual((config["hostname"], config["port"], config["username"]), ("broker.emqx.io", 8883, ""))
+        self.assertIn((f"{wire.PREFIX}/{routing}/state", 1), subscriptions())
+
+        pump(self.mqtt, auto_issue=True, send_bindings=True)
+        binding = json.loads(self.mqtt.publish.call_args.args[1])
+        key = bytes.fromhex(KEY)
+        now = int(timezone.now().timestamp())
+        def state(seq, status, session=""):
+            self.receive(routing, "state", wire.signed(
+                key, "state", routing, logical, session_id=session, seq=seq, status=status,
+                energy_wh="0.000", expires_at=now + 60,
+            ))
+        state(1, "READY")
+        self.confirm_binding(binding)
+        pump(self.mqtt, auto_issue=True)
+        self.assertFalse(PaymentOrder.objects.exists())
+
+        self.receive(routing, "ack", wire.signed(
+            key, "ack", routing, logical, acked_message_id=binding["message_id"],
+            acked_type="station", status="SUCCESS", firmware_version="2.10",
+        ))
+        pump(self.mqtt, auto_issue=True)
+        order = PaymentOrder.objects.get(station_active=True)
+        self.assertEqual(order.qr_command["device"], routing)
+        state(2, "QR_DISPLAYED", order.session_code)
+        self.assertIsNotNone(self.checkout(logical).context["selected"]["qr"])
+        self.assertEqual(self.transfer(order, 987).status_code, 200)
         pump(self.mqtt)
-        self.assertFalse(self.mqtt.publish.called)
-        self.assertEqual(PaymentOrder.objects.count(), 0)
+        topic, payload = self.mqtt.publish.call_args.args
+        self.assertEqual(topic, f"{wire.PREFIX}/{routing}/start")
+        self.assertEqual(json.loads(payload)["session_id"], order.session_code)
 
     def test_qr_requires_payment_click_and_minimum_firmware(self):
         self.state("alias-1", 1)

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import certifi
 import qrcode
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import DatabaseError, transaction
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
@@ -23,11 +24,11 @@ from django.utils import timezone
 from django.views.decorators.cache import never_cache
 
 from . import payment_wire as wire
-from .device_identity import device_is_online
+from .device_identity import device_is_online, public_device_routes
 from .models import (
     ChargerPort, ChargingSession, ChargingStation, MqttReceipt, PaymentOrder, StationTransfer,
 )
-from .mqtt_config import PUBLIC_BROKER_HOSTS
+from .mqtt_config import PUBLIC_BROKER_HOSTS, PUBLIC_TEST_BROKER, PUBLIC_TEST_PORT
 
 AMOUNT = 10000
 STATION_ID = re.compile(r"(?:ESP32_[0-9]{3}|ESP_[0-9]{4})")
@@ -41,7 +42,17 @@ VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 logger = logging.getLogger(__name__)
 
 
+def _shared_public_broker():
+    return settings.MQTT_PUBLIC_TEST_MODE and not settings.STATION_PAYMENT_MQTT_BROKER
+
+
 def routes():
+    if _shared_public_broker():
+        try:
+            return {route: logical for route, logical in public_device_routes().items()
+                    if STATION_ID.fullmatch(logical)}
+        except ValidationError:
+            return {}
     try:
         mapping = json.loads(settings.STATION_PAYMENT_ROUTES)
     except ValueError:
@@ -65,8 +76,8 @@ def _broker_settings():
             settings.STATION_PAYMENT_MQTT_USERNAME, settings.STATION_PAYMENT_MQTT_PASSWORD,
             settings.STATION_PAYMENT_MQTT_CA_FILE,
         )
-    if settings.MQTT_PUBLIC_TEST_MODE:
-        return "", 0, "", "", ""
+    if _shared_public_broker():
+        return settings.MQTT_BROKER, settings.MQTT_PORT, "", "", settings.MQTT_CA_FILE
     return (settings.MQTT_BROKER, settings.MQTT_PORT, settings.MQTT_USERNAME,
             settings.MQTT_PASSWORD, settings.MQTT_CA_FILE)
 
@@ -74,11 +85,16 @@ def _broker_settings():
 def live():
     host, port, username, password, _ = _broker_settings()
     host = host.strip().lower().rstrip(".")
+    if _shared_public_broker():
+        transport_ok = host == PUBLIC_TEST_BROKER and port == PUBLIC_TEST_PORT
+    else:
+        transport_ok = (bool(re.fullmatch(r"[a-z0-9.-]+", host)) and 1 <= port <= 65535
+                        and bool(username.strip() and password)
+                        and not any(host == public or host.endswith("." + public) for public in PUBLIC_BROKER_HOSTS))
     return (
         settings.STATION_PAYMENT_MODE == "live"
-        and bool(re.fullmatch(r"[a-z0-9.-]+", host)) and 1 <= port <= 65535
-        and bool(username.strip() and password and settings.SEPAY_WEBHOOK_API_KEY)
-        and not any(host == public or host.endswith("." + public) for public in PUBLIC_BROKER_HOSTS)
+        and transport_ok and bool(settings.SEPAY_WEBHOOK_API_KEY)
+        and bool(routes())
         and bool(re.fullmatch(r"[0-9]{6}", settings.STATION_PAYMENT_BANK_BIN))
         and bool(re.fullmatch(r"[0-9]{1,19}", settings.SEPAY_ACCOUNT_NUMBER))
     )
@@ -148,8 +164,7 @@ def _reported_firmware(device):
     ).first() or device.running_version
 
 
-def _supported_firmware(device):
-    reported = _reported_firmware(device)
+def _supported_version(reported):
     if not isinstance(reported, str):
         return False
     version = re.fullmatch(r"([0-9]{1,9}(?:\.[0-9]{1,9}){1,3})(-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?",
@@ -162,12 +177,15 @@ def _supported_firmware(device):
 
 
 def _available(device, now):
-    return device_is_online(device, now) and _supported_firmware(device)
+    return device_is_online(device, now) and (
+        _shared_public_broker() or _supported_version(_reported_firmware(device))
+    )
 
 
 def _binding_confirmed(port, now):
     state = port.payment_state
     return (state.get("binding_confirmed_until", 0) > int(now.timestamp())
+            and (not _shared_public_broker() or _supported_version(state.get("binding_firmware")))
             and ChargingStation.objects.filter(
                 pk=state.get("binding_station_id"), device_id=port.device_id, charging_enabled=True,
             ).exists())
@@ -373,6 +391,7 @@ def _apply(routing, kind, data, now):
                         pk=state.get("binding_station_id"), device_id=port.device_id, charging_enabled=True,
                     ).exists()):
                 state["binding_confirmed_until"] = state["binding_expires_at"]
+                state["binding_firmware"] = data.get("firmware_version")
                 port.save(update_fields=["payment_state"])
             return
         if not order:
@@ -508,7 +527,7 @@ def _selected_station(station, configured, now, requested_session=None):
     if not device_is_online(device, now):
         result["status"] = "Thiết bị đang offline"
         return result
-    if not _supported_firmware(device):
+    if not _shared_public_broker() and not _supported_version(_reported_firmware(device)):
         result["status"] = f"Thiết bị cần firmware {MINIMUM_FIRMWARE} trở lên"
         return result
     logical = configured.get(device.device_id)
@@ -518,6 +537,10 @@ def _selected_station(station, configured, now, requested_session=None):
     if port is None:
         return result
     order = _active(port)
+    if (_shared_public_broker() and port.payment_state.get("binding_firmware")
+            and not _supported_version(port.payment_state["binding_firmware"])):
+        result["status"] = f"Thiết bị cần firmware {MINIMUM_FIRMWARE} trở lên"
+        return result
     if not _binding_confirmed(port, now) and not (order and order.session_id):
         result["status"] = "Đang chờ thiết bị xác nhận gán trụ"
         return result

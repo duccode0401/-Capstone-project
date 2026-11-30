@@ -9,10 +9,10 @@ Kết thúc phiên, ESP tắt relay, báo DONE và trở về trang thanh toán 
 ## Cấu hình và build trên Windows
 
 Mở PowerShell với ESP-IDF 5.5.1. Trong `menuconfig → Example Configuration`, nhập
-SSID/mật khẩu Wi-Fi, MQTT TLS URI riêng (ví dụ `mqtts://mqtt.example.com:8883`),
-tài khoản MQTT của ESP, mã duy nhất dạng `ESP_0001` và khóa HMAC riêng 64 ký tự hex.
-Broker phải có chứng chỉ được ESP-IDF certificate bundle tin cậy. Cho phép NTP
-để ESP xác thực thời hạn bản tin. Đổi COM3 nếu máy nhận cổng khác.
+SSID/mật khẩu Wi-Fi, bật **Use public EMQX MQTT over TLS**, nhập alias
+`SC_TEST_…` đã cấp, mã logic `ESP_0001` và khóa HMAC riêng 64 ký tự hex.
+Broker công cộng dùng `broker.emqx.io:8883`. Cho phép NTP để ESP xác thực
+thời hạn bản tin. Đổi COM3 nếu máy nhận cổng khác.
 
 ```powershell
 . "C:\Espressif\tools\Microsoft.v5.5.1.PowerShell_profile.ps1"
@@ -35,19 +35,16 @@ khỏi relay. Dùng `Ctrl + ]` để thoát monitor.
 
 ## Đồng bộ với web
 
-Đặt `MQTT_PUBLIC_TEST_MODE=false`. Dùng cùng broker TLS cho heartbeat và thanh toán.
-Web dùng tài khoản backend; ESP dùng tài khoản và ACL của riêng nó. Ví dụ với
-`ESP_0001`, cấp ESP quyền publish `iot/charge_station/v1/heartbeat` và các
-topic `iot/charge_station/v1/payment/ESP_0001/{state,sync,ack}`; cấp subscribe cho
-`{station,qr,start,ack}` trong namespace thanh toán của chính nó. Web cần quyền
-đối ứng và quyền ACK heartbeat.
+Trong `smartcharge/.env`, đặt `MQTT_PUBLIC_TEST_MODE=true`, `MQTT_BROKER=broker.emqx.io`,
+`MQTT_PORT=8883`, `MQTT_PUBLIC_TEST_DEVICE` bằng alias đã nhập trên ESP và
+`MQTT_PUBLIC_TEST_LOGICAL_DEVICE=ESP_0001`. Để trống `STATION_PAYMENT_MQTT_BROKER`
+để dùng chung broker công cộng. Với nhiều ESP, khai báo các alias riêng trong
+`MQTT_PUBLIC_TEST_EXTRA_DEVICES`.
 
-Đặt `STATION_PAYMENT_MODE=live`, `STATION_PAYMENT_ROUTES={"ESP_0001":"ESP_0001"}`
-và `STATION_PAYMENT_KEY_ESP_0001` giống khóa HMAC của ESP. Cấu hình SePay theo
-[hướng dẫn Web](../../smartcharge/WEB_BUILD_GUIDE.md#thanh-toán-vietqr-theo-trụ)
-và chạy cả Django lẫn `python mqtt_subscriber.py`. Khi thiết bị xuất hiện trong
-admin, tạo **Trụ sạc** bằng đúng mã `ESP_0001`. Mã `SC_TEST_…` của firmware
-giám sát cũ thuộc chế độ broker công cộng. Trong hệ thống mới, gán trụ cho bản ghi
-`ESP_0001` mà firmware 2.10 đăng ký.
+Đặt `STATION_PAYMENT_MODE=live`, cấu hình SePay và nhập `STATION_PAYMENT_KEY_ESP_0001`
+giống khóa HMAC của ESP. Chạy cả Django và `python mqtt_subscriber.py`. Trong Admin,
+gán trụ cho bản ghi thiết bị theo đúng alias `SC_TEST_…`; LCD sẽ hiện mã logic `ESP_0001`.
+Broker công cộng có thể làm gián đoạn bản tin và người khác có thể đọc nội dung công khai
+trên topic. Khóa HMAC chỉ lưu trong cấu hình ESP và web.
 
 Xem [giao thức MQTT](../../MQTT_PAYMENT_PROTOCOL.md) để biết schema và mẫu HMAC.

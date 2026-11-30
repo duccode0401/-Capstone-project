@@ -11,16 +11,28 @@ config ESP_WIFI_PASSWORD
     default ""
     help
 	WiFi password (WPA or WPA2) for the example to use.
+config SC_MQTT_PUBLIC
+    bool "Use public EMQX MQTT over TLS"
+    default y
+
+config SC_MQTT_PUBLIC_ALIAS
+    string "Provisioned public MQTT alias (SC_TEST_ followed by 16 hex digits)"
+    depends on SC_MQTT_PUBLIC
+    default ""
+
 config SC_MQTT_URI
     string "Private MQTT TLS URI (mqtts://host:8883)"
+    depends on !SC_MQTT_PUBLIC
     default ""
 
 config SC_MQTT_USER
     string "MQTT device username"
+    depends on !SC_MQTT_PUBLIC
     default ""
 
 config SC_MQTT_PASSWORD
     string "MQTT device password"
+    depends on !SC_MQTT_PUBLIC
     default ""
 
 config SC_DEVICE_ID

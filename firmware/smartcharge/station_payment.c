@@ -25,8 +25,15 @@
 
 #define RELAY GPIO_NUM_25
 #define DEVICE CONFIG_SC_DEVICE_ID
-#define PAYMENT "iot/charge_station/v1/payment/" DEVICE "/"
+#ifdef CONFIG_SC_MQTT_PUBLIC
+#define ROUTE CONFIG_SC_MQTT_PUBLIC_ALIAS
+#define HEARTBEAT "iot/charge_station/test/" ROUTE "/heartbeat"
+#else
+#define ROUTE DEVICE
 #define HEARTBEAT "iot/charge_station/v1/heartbeat"
+#endif
+#define PAYMENT "iot/charge_station/v1/payment/" ROUTE "/"
+#define FW_VERSION "2.10"
 #define AMOUNT 10000
 #define INBOX_CAPACITY 8
 #define COUNTER_MAX 9007199254740991LL
@@ -83,10 +90,21 @@ static bool persist(void)
     return storage_ok;
 }
 
+static bool valid_route(void)
+{
+#ifdef CONFIG_SC_MQTT_PUBLIC
+    const char *route = ROUTE;
+    return strlen(route) == 24 && !strncmp(route, "SC_TEST_", 8) &&
+        strspn(route + 8, "0123456789abcdef") == 16;
+#else
+    return true;
+#endif
+}
+
 static bool decode_key(void)
 {
     const char *hex = CONFIG_SC_PAYMENT_KEY;
-    if (strlen(DEVICE) != 8 || strncmp(DEVICE, "ESP_", 4) ||
+    if (!valid_route() || strlen(DEVICE) != 8 || strncmp(DEVICE, "ESP_", 4) ||
         strspn(DEVICE + 4, "0123456789") != 4 || strlen(hex) != 64 ||
         strspn(hex, "0123456789abcdefABCDEF") != 64) {
         return false;
@@ -241,16 +259,18 @@ static void send_ack(esp_mqtt_client_handle_t client, const char *kind, const ch
 {
     char id[26], signature[65], canonical[240], json[400];
     const char *status = accepted ? "SUCCESS" : "FAILED";
+    bool station = !strcmp(kind, "station");
     message_id(id);
-    snprintf(canonical, sizeof(canonical), "SC-PAYMENT-1\nack\n2\n%s\n%s\n%s\n%s\n%s\n%s",
-             id, DEVICE, DEVICE, reference, kind, status);
+    snprintf(canonical, sizeof(canonical), "SC-PAYMENT-1\nack\n2\n%s\n%s\n%s\n%s\n%s\n%s%s",
+             id, ROUTE, DEVICE, reference, kind, status, station ? "\n" FW_VERSION : "");
     if (!sign(signature, canonical)) {
         return;
     }
     snprintf(json, sizeof(json),
              "{\"protocol_version\":2,\"message_id\":\"%s\",\"device\":\"%s\",\"logical_device\":\"%s\","
-             "\"acked_message_id\":\"%s\",\"acked_type\":\"%s\",\"status\":\"%s\",\"signature\":\"%s\"}",
-             id, DEVICE, DEVICE, reference, kind, status, signature);
+             "\"acked_message_id\":\"%s\",\"acked_type\":\"%s\",\"status\":\"%s\",\"signature\":\"%s\"%s}",
+             id, ROUTE, DEVICE, reference, kind, status, signature,
+             station ? ",\"firmware_version\":\"" FW_VERSION "\"" : "");
     esp_mqtt_client_enqueue(client, PAYMENT "ack", json, 0, 1, 0, true);
 }
 
@@ -299,10 +319,10 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
     }
 
     const char *id = field(obj, "message_id", 25);
-    const char *device = field(obj, "device", 8);
+    const char *device = field(obj, "device", 31);
     const char *logical = field(obj, "logical_device", 8);
     const char *signature = field(obj, "signature", 64);
-    if (!valid_message_id(id) || !device || strcmp(device, DEVICE) ||
+    if (!valid_message_id(id) || !device || strcmp(device, ROUTE) ||
         !logical || strcmp(logical, DEVICE) || number(obj, "protocol_version") != 2) {
         cJSON_Delete(obj);
         return;
@@ -423,11 +443,11 @@ static void heartbeat(esp_mqtt_client_handle_t client, int64_t uptime_us, bool s
     message_id(id);
     snprintf(json, sizeof(json),
         "{\"protocol_version\":2,\"message_type\":\"heartbeat\",\"message_id\":\"%s\","
-        "\"device\":\"%s\",\"logical_device\":\"%s\",\"firmware_version\":\"2.10\","
+        "\"device\":\"%s\",\"logical_device\":\"%s\",\"firmware_version\":\"" FW_VERSION "\","
         "\"uptime_ms\":%lld,\"free_heap\":%lu,\"min_free_heap\":%lu,\"rssi\":%d,"
         "\"dropped_messages\":0,\"reset_reason\":%d,\"mqtt_connected\":true,"
         "\"relay_on\":%s,\"sensor_status\":\"%s\",\"display_status\":\"OK\",\"mode\":\"NORMAL\"}",
-        id, DEVICE, DEVICE, (long long)(uptime_us / 1000),
+        id, ROUTE, DEVICE, (long long)(uptime_us / 1000),
         (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size(),
         rssi > 0 ? 0 : rssi, esp_reset_reason(), relay_on ? "true" : "false", sensor_ok ? "OK" : "ERROR");
     esp_mqtt_client_enqueue(client, HEARTBEAT, json, 0, 1, 0, true);
@@ -451,7 +471,7 @@ static void publish_state(esp_mqtt_client_handle_t client, int64_t now, bool syn
         snprintf(energy, sizeof(energy), "%.3f", energy_wh);
         snprintf(canonical, sizeof(canonical),
                  "SC-PAYMENT-1\n%s\n2\n%s\n%s\n%s\n%s\n%s\n%s\n%lld\n%lld",
-                 report_kind, report_id, DEVICE, DEVICE, session, status, energy,
+                 report_kind, report_id, ROUTE, DEVICE, session, status, energy,
                  (long long)report_expiry, (long long)state_seq);
         if (!sign(signature, canonical)) {
             return;
@@ -460,7 +480,7 @@ static void publish_state(esp_mqtt_client_handle_t client, int64_t now, bool syn
                  "{\"protocol_version\":2,\"message_id\":\"%s\",\"device\":\"%s\",\"logical_device\":\"%s\","
                  "\"session_id\":\"%s\",\"status\":\"%s\",\"energy_wh\":\"%s\",\"expires_at\":%lld,"
                  "\"seq\":%lld,\"signature\":\"%s\"}",
-                 report_id, DEVICE, DEVICE, session, status, energy,
+                 report_id, ROUTE, DEVICE, session, status, energy,
                  (long long)report_expiry, (long long)state_seq, signature);
     }
     char topic[sizeof(PAYMENT "state")];
@@ -506,7 +526,7 @@ void station_payment_tick(esp_mqtt_client_handle_t client, const power_meter_t *
         next_heartbeat_us = 0;
         reset_report();
     }
-    if (connected && us >= next_heartbeat_us) {
+    if (connected && valid_route() && us >= next_heartbeat_us) {
         heartbeat(client, us, meter_ok);
         next_heartbeat_us = us + 8000000;
     }
@@ -545,7 +565,7 @@ void station_payment_tick(esp_mqtt_client_handle_t client, const power_meter_t *
 void station_payment_mqtt_event(esp_mqtt_event_handle_t event)
 {
     if (event->event_id == MQTT_EVENT_CONNECTED) {
-        if (inbox) {
+        if (inbox && valid_route()) {
             xQueueReset(inbox);
             esp_mqtt_client_subscribe(event->client, PAYMENT "station", 1);
             esp_mqtt_client_subscribe(event->client, PAYMENT "qr", 1);
