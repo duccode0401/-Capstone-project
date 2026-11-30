@@ -13,21 +13,21 @@ iot/charge_station/test/<SC_TEST_alias>/heartbeat
 iot/charge_station/test/<SC_TEST_alias>/ack
 ```
 
-Firmware lưu alias ở NVS key `mqtt_alias`; alias không đổi sau reboot. Lấy alias từ output của `tools/provision.py`, dòng UART `Public route alias=...` hoặc lệnh USB `STATUS`, rồi cấu hình Web:
+Firmware 2.10 dùng alias đã nhập trong ESP-IDF menuconfig. Nếu nâng cấp thiết bị đang giám sát, dùng lại alias `SC_TEST_…` đã cấp cho thiết bị, rồi cấu hình Web:
 
 ```dotenv
 MQTT_PUBLIC_TEST_MODE=true
 MQTT_PUBLIC_TEST_DEVICE=SC_TEST_0123456789abcdef
-MQTT_PUBLIC_TEST_LOGICAL_DEVICE=ESP32_001
+MQTT_PUBLIC_TEST_LOGICAL_DEVICE=ESP_0001
 MQTT_BROKER=broker.emqx.io
 MQTT_PORT=8883
 ```
 
-Payload v2 dùng `device` bằng alias để định tuyến và `logical_device=ESP32_001` cho danh tính nghiệp vụ. ACK trả về đúng topic alias, giữ nguyên `message_id` và `message_type`. TLS luôn dùng CA store hệ điều hành và xác minh hostname `broker.emqx.io`.
+Payload v2 dùng `device` bằng alias để định tuyến và `logical_device=ESP_0001` cho danh tính nghiệp vụ. ACK trả về đúng topic alias, giữ nguyên `message_id` và `message_type`. TLS luôn dùng CA store hệ điều hành và xác minh hostname `broker.emqx.io`.
 
-Public mode accepts only idle telemetry, allow-listed device logs and heartbeat data. It cannot create payment orders, mark charging complete, publish relay commands or start a charging session. Never use an anonymous public broker for real charging operations.
+Public monitoring accepts idle telemetry, allow-listed device logs and heartbeats. When station payments run in live mode, the broker also carries signed station assignments, VietQR, START and charging state. Public broker clients can observe payloads and interrupt delivery. Configure a distinct HMAC key per device.
 
-For an operational deployment set `MQTT_PUBLIC_TEST_MODE=false`, use a private TLS broker and unique backend credentials. The backend deliberately rejects known public brokers in this mode. Current firmware-compatible operational topics remain `iot/charge_station/v1/telemetry`, `logs`, `heartbeat`, `status`, device ACK and orders topics.
+To use a private broker instead, set `MQTT_PUBLIC_TEST_MODE=false`, use a private TLS broker and unique backend credentials. The backend deliberately rejects known public brokers in this mode. Current firmware-compatible operational topics remain `iot/charge_station/v1/telemetry`, `logs`, `heartbeat`, `status`, device ACK and orders topics.
 
 Copy `.env.example` to `.env` and set the broker through `MQTT_BROKER`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD` and optional `MQTT_CA_FILE`. Leave `MQTT_CA_FILE` empty for a certificate issued by a public CA. Secrets and databases must not be committed.
 

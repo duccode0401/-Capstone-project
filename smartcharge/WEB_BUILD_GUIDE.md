@@ -31,7 +31,7 @@ MQTT_PUBLIC_TEST_LOGICAL_DEVICE=ESP32_001
 
 Subscriber kết nối TLS ẩn danh đến `broker.emqx.io:8883`, nhận ba topic `telemetry`, `logs` và `heartbeat` dưới `iot/charge_station/test/<alias>/`. ACK phát trên `iot/charge_station/test/<alias>/ack`. Payload `device` phải trùng alias. Firmware legacy vẫn dùng được khi gửi telemetry và log lên topic của alias. Chế độ này dùng `db-public-test.sqlite3`. OTA và lệnh sạc cũ không chạy ở chế độ công cộng. VietQR và lệnh sạc HMAC dùng chung broker khi cấu hình `STATION_PAYMENT_MODE=live` như bên dưới.
 
-Alias được firmware lưu bền vững tại NVS key `mqtt_alias`. Nếu dùng NVS mới, lấy alias từ output provisioning; nếu giữ NVS OTA cũ, boot firmware mới một lần rồi đọc dòng UART `Public route alias=...`. Đặt chính xác alias đó vào `MQTT_PUBLIC_TEST_DEVICE`; giữ `MQTT_PUBLIC_TEST_LOGICAL_DEVICE=ESP32_001`.
+Trong firmware 2.10, nhập alias đã cấp trong ESP-IDF menuconfig. Đặt cùng alias vào `MQTT_PUBLIC_TEST_DEVICE` và đặt `MQTT_PUBLIC_TEST_LOGICAL_DEVICE` bằng mã logic trên firmware, ví dụ `ESP_0001`.
 
 Live test tùy chọn dùng alias thử riêng, sau khi đã chạy migration:
 
