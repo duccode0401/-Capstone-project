@@ -11,6 +11,7 @@ PREFIX = "iot/charge_station/v1/payment"
 STATUSES = {"READY", "QR_DISPLAYED", "STARTED", "CHARGING", "DONE", "ABORTED", "ERROR"}
 COMMON = ("protocol_version", "message_id", "device", "logical_device")
 FIELDS = {
+    "station": ("assigned", "expires_at"),
     "qr": ("session_id", "amount_vnd", "payment_content", "qr_payload", "expires_at", "seq"),
     "start": ("session_id", "amount_vnd", "port", "expires_at", "seq"),
     "state": ("session_id", "status", "energy_wh", "expires_at", "seq"),

@@ -252,7 +252,7 @@ def _timeout_worker(payment_client):
                 if not settings.MQTT_PUBLIC_TEST_MODE:
                     dispatch_paid_orders()
             if payment_client is not None:
-                station_payment.pump(payment_client)
+                station_payment.pump(payment_client, auto_issue=True, send_bindings=True)
         except (DatabaseError, ValidationError):
             logger.warning("MQTT maintenance deferred")
         finally:

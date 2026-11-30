@@ -168,6 +168,11 @@ def _ready(port, now):
             and port.payment_state.get("status") in {"READY", "QR_DISPLAYED"})
 
 
+def _displayed(port, order):
+    state = port.payment_state
+    return state.get("status") == "QR_DISPLAYED" and state.get("session_id") == order.session_code
+
+
 @transaction.atomic
 def prepare_order(port_id, now):
     port = ports().select_for_update().select_related("device").get(pk=port_id)
@@ -176,7 +181,7 @@ def prepare_order(port_id, now):
         return None
     if order and order.session_id:
         return None
-    if order and order.expires_at > now:
+    if order and order.expires_at > now and order.command_ack != "FAILED":
         return order if _payable_qr(order) else None
     if order:
         order.station_active = False
@@ -218,7 +223,7 @@ def _publish_pending(client, port_id, now):
     if not data or data["expires_at"] <= int(now.timestamp()):
         return
     if order.session_id:
-        if order.session.status != "assigned" or not _ready(port, now):
+        if order.session.status != "assigned" or not _ready(port, now) or not _displayed(port, order):
             return
     elif (not _available(port.device, now) or not _payable_qr(order)
           or not _ready(port, now) or _busy(port.device)):
@@ -232,10 +237,22 @@ def _publish_pending(client, port_id, now):
     client.publish(f"{wire.PREFIX}/{routing}/{kind}", json.dumps(data), qos=1, retain=False)
 
 
-def pump(client):
+def publish_station_bindings(client, now):
+    assigned = set(ChargingStation.objects.filter(charging_enabled=True).values_list("device__device_id", flat=True))
+    for routing, logical in routes().items():
+        key = device_key(logical)
+        if key:
+            data = wire.signed(key, "station", routing, logical,
+                               assigned=int(routing in assigned), expires_at=int(now.timestamp()) + 20)
+            client.publish(f"{wire.PREFIX}/{routing}/station", json.dumps(data), qos=1, retain=False)
+
+
+def pump(client, *, auto_issue=False, send_bindings=False):
     if not live() or not client.is_connected():
         return
     try:
+        if send_bindings:
+            publish_station_bindings(client, timezone.now())
         port_ids = list(ports().values_list("pk", flat=True))
     except DatabaseError:
         logger.warning("Could not list stations for payment dispatch")
@@ -243,6 +260,8 @@ def pump(client):
     for port_id in port_ids:
         try:
             now = timezone.now()
+            if auto_issue:
+                prepare_order(port_id, now)
             _publish_pending(client, port_id, now)
         except (DatabaseError, ChargerPort.DoesNotExist):
             logger.warning("Station payment dispatch deferred for port %s", port_id)
@@ -280,7 +299,7 @@ def _state(port, order, data, kind, now):
             order.station_active = False
             order.save(update_fields=["station_active"])
 
-    state.update(status=status,
+    state.update(status=status, session_id=data["session_id"],
                  seen=int(now.timestamp()), in_seq=data["seq"], energy_wh=data["energy_wh"])
     if kind == "sync" and order and status in {"READY", "QR_DISPLAYED"}:
         order.command_ack = ""
@@ -317,7 +336,11 @@ def _apply(routing, kind, data, now):
             return
     else:
         if not _state(port, order, data, kind, now):
-            return
+            # The device may reboot after DONE was committed and before receiving the ACK.
+            if data["status"] != "DONE" or not PaymentOrder.objects.filter(
+                port=port, session_code=data["session_id"], session__status="done",
+            ).exists():
+                return
         MqttReceipt.objects.create(device_id=port.device_id, message_id=data["message_id"],
                                    digest=data["signature"], last_seen_at=now)
     ack_id = hashlib.sha256(f"payment-ack/{routing}/{kind}/{data['message_id']}".encode("ascii")).hexdigest()
@@ -397,6 +420,7 @@ def reconcile(event, now):
         else:
             can_start = (
                 port.is_active and _available(port.device, now) and _ready(port, now) and key is not None
+                and _displayed(port, order)
                 and order.qr_command.get("device") == port.device.device_id
                 and order.qr_command.get("logical_device") == logical
                 and not _busy(port.device)
@@ -422,7 +446,7 @@ def reconcile(event, now):
     return JsonResponse({"success": True})
 
 
-def _selected_station(station, configured, now, show_qr):
+def _selected_station(station, configured, now, requested_session=None):
     result = {"logical": str(station.pk), "status": "Trụ chưa sẵn sàng",
               "qr": None, "memo": None, "can_pay": False}
     device = station.device
@@ -450,11 +474,14 @@ def _selected_station(station, configured, now, show_qr):
     elif _ready(port, now) and not _busy(device):
         payable = order and order.expires_at > now and _payable_qr(order)
         result["can_pay"] = bool(payable or port.payment_state.get("status") == "READY")
-        if payable and show_qr:
+        show_qr = payable and requested_session == order.session_code
+        if show_qr and _displayed(port, order):
             image = io.BytesIO()
             qrcode.make(order.qr_command["qr_payload"]).save(image, format="PNG")
             result.update(status="Chờ thanh toán", qr=base64.b64encode(image.getvalue()).decode("ascii"),
                           memo=order.code, can_pay=False)
+        elif show_qr:
+            result.update(status="Đang chờ trụ hiển thị mã VietQR", can_pay=False)
         elif result["can_pay"]:
             result["status"] = "Sẵn sàng thanh toán"
     return result
@@ -472,7 +499,7 @@ def checkout(request):
     station_id = request.POST.get("station") if request.method == "POST" else request.GET.get("station")
     station = next((item for item in stations if str(item.pk) == station_id), None)
     if request.method == "POST":
-        if station and _selected_station(station, configured, now, False)["can_pay"]:
+        if station and _selected_station(station, configured, now)["can_pay"]:
             port = ports().filter(device=station.device).first()
             if port:
                 try:
@@ -480,12 +507,12 @@ def checkout(request):
                 except (DatabaseError, ChargerPort.DoesNotExist):
                     return HttpResponse("Chưa tạo được mã thanh toán.", status=503)
                 if order:
-                    return redirect(f"{reverse('myapp:payment_order')}?station={station.pk}&pay=1")
+                    return redirect(f"{reverse('myapp:payment_order')}?station={station.pk}&pay={order.session_code}")
         return redirect(f"{reverse('myapp:payment_order')}?station={station.pk}" if station
                         else reverse("myapp:payment_order"))
     data = {
         "stations": [{"logical": str(item.pk), "label": item.name} for item in stations],
-        "selected": _selected_station(station, configured, now, request.GET.get("pay") == "1")
+        "selected": _selected_station(station, configured, now, request.GET.get("pay"))
         if station else None,
     }
     if request.GET.get("format") == "json":

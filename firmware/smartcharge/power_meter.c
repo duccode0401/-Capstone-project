@@ -4,6 +4,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 /* ===== ADC ===== */
 #include "esp_adc/adc_continuous.h"
@@ -99,7 +100,7 @@ static void adc_calibration_init(void)
 }
 
 /* ===== CALIB ZERO ===== */
-static void adc_calibrate_zero(void)
+static esp_err_t adc_calibrate_zero(void)
 {
     uint8_t buf[256];
     uint32_t len;
@@ -108,7 +109,8 @@ static void adc_calibrate_zero(void)
 
     ESP_LOGI(TAG, "CALIB CURRENT ZERO: ENSURE NO CURRENT THROUGH WCS1800");
 
-    while (cnt_i < RMS_SAMPLES)
+    int64_t deadline = esp_timer_get_time() + 1500000;
+    while (cnt_i < RMS_SAMPLES && esp_timer_get_time() < deadline)
     {
         if (adc_continuous_read(adc_handle, buf, sizeof(buf), &len, 100) != ESP_OK)
             continue;
@@ -117,7 +119,8 @@ static void adc_calibrate_zero(void)
         {
             adc_digi_output_data_t *p = (void *)&buf[i];
             int mv;
-            adc_cali_raw_to_voltage(adc_cali, p->type1.data, &mv);
+            if (adc_cali_raw_to_voltage(adc_cali, p->type1.data, &mv) != ESP_OK)
+                return ESP_FAIL;
 
             float v = mv / 1000.0f;
 
@@ -129,22 +132,25 @@ static void adc_calibrate_zero(void)
         }
     }
 
+    if (cnt_i < RMS_SAMPLES) return ESP_ERR_TIMEOUT;
     I_ZERO = sum_i / cnt_i;
     // LM358 output is biased at 1.65 V.
     V_ZERO = ZMPT_OFFSET_V;
 
     ESP_LOGI(TAG, "ZERO DONE: I_ZERO=%.4f  V_ZERO=%.4f", I_ZERO, V_ZERO);
+    return ESP_OK;
 }
 
 /* ===== DO RMS ===== */
-static void adc_measure_rms(float *irms, float *vrms)
+static esp_err_t adc_measure_rms(float *irms, float *vrms)
 {
     uint8_t buf[256];
     uint32_t len;
     float sum_i2 = 0, sum_v = 0, sum_v2 = 0;
     int ci = 0, cv = 0;
 
-    while (ci < RMS_SAMPLES || cv < RMS_SAMPLES)
+    int64_t deadline = esp_timer_get_time() + 1000000;
+    while ((ci < RMS_SAMPLES || cv < RMS_SAMPLES) && esp_timer_get_time() < deadline)
     {
         if (adc_continuous_read(adc_handle, buf, sizeof(buf), &len, 100) != ESP_OK)
             continue;
@@ -153,7 +159,8 @@ static void adc_measure_rms(float *irms, float *vrms)
         {
             adc_digi_output_data_t *p = (void *)&buf[i];
             int mv;
-            adc_cali_raw_to_voltage(adc_cali, p->type1.data, &mv);
+            if (adc_cali_raw_to_voltage(adc_cali, p->type1.data, &mv) != ESP_OK)
+                return ESP_FAIL;
 
             float v = mv / 1000.0f;
 
@@ -175,6 +182,7 @@ static void adc_measure_rms(float *irms, float *vrms)
         }
     }
 
+    if (ci < RMS_SAMPLES || cv < RMS_SAMPLES) return ESP_ERR_TIMEOUT;
     *irms = sqrtf(sum_i2 / RMS_SAMPLES);
     // Suppress the small apparent current caused by ADC noise near zero.
     if (*irms < CURRENT_NOISE_FLOOR_A) {
@@ -190,6 +198,7 @@ static void adc_measure_rms(float *irms, float *vrms)
     float amplifier_output_rms = sqrtf(ac_mean_square);
     *vrms = (amplifier_output_rms / ZMPT_AMPLIFIER_GAIN) *
             ZMPT_GAIN * ZMPT_CALIBRATION_FACTOR;
+    return ESP_OK;
 }
 
 /* ========================================================= */
@@ -200,15 +209,15 @@ esp_err_t power_meter_init(void)
 {
     adc_calibration_init();
     adc_continuous_init();
-    adc_calibrate_zero();
-    return ESP_OK;
+    return adc_calibrate_zero();
 }
 
 esp_err_t power_meter_get(power_meter_t *meter)
 {
     if (!meter) return ESP_ERR_INVALID_ARG;
 
-    adc_measure_rms(&meter->Irms, &meter->Vrms);
+    esp_err_t result = adc_measure_rms(&meter->Irms, &meter->Vrms);
+    if (result != ESP_OK) return result;
     meter->P = meter->Irms * meter->Vrms;
 
     return ESP_OK;

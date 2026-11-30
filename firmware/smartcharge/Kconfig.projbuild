@@ -11,4 +11,28 @@ config ESP_WIFI_PASSWORD
     default ""
     help
 	WiFi password (WPA or WPA2) for the example to use.
+config SC_MQTT_URI
+    string "Private MQTT TLS URI (mqtts://host:8883)"
+    default ""
+
+config SC_MQTT_USER
+    string "MQTT device username"
+    default ""
+
+config SC_MQTT_PASSWORD
+    string "MQTT device password"
+    default ""
+
+config SC_DEVICE_ID
+    string "Device code (ESP_0001)"
+    default "ESP_0001"
+
+config SC_PAYMENT_KEY
+    string "Device HMAC key (64 hexadecimal digits)"
+    default ""
+
+config SC_TARGET_MWH
+    int "Energy per paid session (mWh)"
+    range 1 1000000
+    default 900
 endmenu

@@ -70,7 +70,12 @@ class StationPaymentTests(TransactionTestCase):
         return payload
 
     def checkout(self, logical):
-        return self.client.get(reverse("myapp:payment_order"), {"station": self.stations[logical].pk, "pay": 1})
+        station = self.stations[logical]
+        order = PaymentOrder.objects.filter(port__device_id=station.device_id, station_active=True).first()
+        params = {"station": station.pk}
+        if order:
+            params["pay"] = order.session_code
+        return self.client.get(reverse("myapp:payment_order"), params)
 
     def click_pay(self, logical="ESP_0001"):
         return self.client.post(reverse("myapp:payment_order"), {"station": self.stations[logical].pk})
@@ -120,6 +125,28 @@ class StationPaymentTests(TransactionTestCase):
         self.assertContains(response, "Thiết bị đang offline")
         self.assertIsNone(response.context["selected"]["qr"])
 
+    def test_worker_signs_binding_and_issues_lcd_order_without_web_click(self):
+        self.state("alias-1", 1)
+        self.mqtt.reset_mock()
+        pump(self.mqtt, auto_issue=True, send_bindings=True)
+        published = {call.args[0]: json.loads(call.args[1]) for call in self.mqtt.publish.call_args_list}
+        binding = published[f"{wire.PREFIX}/alias-1/station"]
+        self.assertEqual(binding["logical_device"], "ESP_0001")
+        self.assertEqual(binding["assigned"], 1)
+        self.assertEqual(binding["signature"], wire.signature(bytes.fromhex(KEY), "station", binding))
+        self.assertEqual(published[f"{wire.PREFIX}/alias-1/qr"], self.order().qr_command)
+        response = self.client.get(reverse("myapp:payment_order"),
+                                   {"station": self.stations["ESP_0001"].pk})
+        self.assertIsNone(response.context["selected"]["qr"])
+        self.assertIn(f"pay={self.order().session_code}", self.click_pay().url)
+        self.assertEqual(PaymentOrder.objects.count(), 1)
+        ChargingStation.objects.filter(pk=self.stations["ESP_0001"].pk).update(charging_enabled=False)
+        self.mqtt.reset_mock()
+        pump(self.mqtt, auto_issue=True, send_bindings=True)
+        published = {call.args[0]: json.loads(call.args[1]) for call in self.mqtt.publish.call_args_list}
+        self.assertEqual(published[f"{wire.PREFIX}/alias-1/station"]["assigned"], 0)
+        self.assertNotIn(f"{wire.PREFIX}/alias-1/qr", published)
+
     def test_separate_stations_and_identical_mqtt_and_web_qr(self):
         self.state("alias-1", 1)
         self.state("alias-2", 1)
@@ -131,12 +158,13 @@ class StationPaymentTests(TransactionTestCase):
         pump(self.mqtt)
         self.assertEqual(PaymentOrder.objects.count(), 2)
         self.assertEqual(self.mqtt.publish.call_count, 2)
-        for call in self.mqtt.publish.call_args_list:
+        for call in list(self.mqtt.publish.call_args_list):
             topic, payload = call.args
             routing = topic.split("/")[-2]
             order = self.order(routing)
             self.assertEqual(json.loads(payload), order.qr_command)
             self.assertEqual(call.kwargs, {"qos": 1, "retain": False})
+            self.state(routing, 2, "QR_DISPLAYED", order.session_code)
             response = self.checkout(order.qr_command["logical_device"])
             png = base64.b64decode(response.context["selected"]["qr"])
             decoded = zxingcpp.read_barcode(Image.open(io.BytesIO(png)))
@@ -153,6 +181,7 @@ class StationPaymentTests(TransactionTestCase):
         self.click_pay()
         pump(self.mqtt)
         order = self.order()
+        self.state("alias-1", 2, "QR_DISPLAYED", order.session_code)
         cases = {
             1: ("UNMATCHED", {"content": "unrelated"}),
             2: ("UNDERPAID", {"transferAmount": 9999}),
@@ -237,9 +266,17 @@ class StationPaymentTests(TransactionTestCase):
         self.assertEqual(order.session.status, "done")
         self.assertFalse(PaymentOrder.objects.filter(station_active=True).exists())
         self.state("alias-1", 5, "READY")
-        self.click_pay()
-        pump(self.mqtt)
-        self.assertNotEqual(order.pk, self.order().pk)
+        pump(self.mqtt, auto_issue=True)
+        replacement = self.order()
+        self.assertNotEqual(order.pk, replacement.pk)
+        self.state("alias-1", 6, "QR_DISPLAYED", replacement.session_code)
+        replay = self.state("alias-1", 7, "DONE", order.session_code, kind="sync")
+        ack = json.loads(self.mqtt.publish.call_args.args[1])
+        self.assertEqual(ack["acked_message_id"], replay["message_id"])
+        self.assertEqual(self.order().pk, replacement.pk)
+        response = self.client.get(reverse("myapp:payment_order"),
+                                   {"station": self.stations["ESP_0001"].pk, "pay": order.session_code})
+        self.assertIsNone(response.context["selected"]["qr"])
 
     def test_two_workers_and_customers_reuse_single_order(self):
         self.state("alias-1", 1)
@@ -269,14 +306,15 @@ class StationPaymentTests(TransactionTestCase):
         self.click_pay()
         pump(self.mqtt)
         order = self.order()
+        self.state("alias-1", 3, "QR_DISPLAYED", order.session_code)
         self.transfer(order, 77)
         self.mqtt.reset_mock()
 
         self.receive("alias-2", "state", ready)
         self.receive("alias-1", "state", {**ready, "seq": 9})
         self.state("alias-1", 1, "STARTED", order.session_code)
-        self.state("alias-1", 3, "DONE", "00000000")
-        self.state("alias-1", 3, "DONE", order.session_code,
+        self.state("alias-1", 4, "DONE", "00000000")
+        self.state("alias-1", 4, "DONE", order.session_code,
                    expires_at=int(timezone.now().timestamp()) - 1)
         self.assertEqual(self.order().session.status, "assigned")
         self.assertFalse(self.mqtt.publish.called)
@@ -320,8 +358,11 @@ class StationPaymentTests(TransactionTestCase):
         self.assertContains(self.checkout("ESP_0001"), "Thiết bị cần firmware 2.10")
 
         ChargerDevice.objects.filter(pk=station.device_id).update(mqtt_health={"firmware_version": "2.10"})
-        self.assertIn("pay=1", self.click_pay().url)
+        response = self.click_pay()
+        self.assertIn(f"pay={self.order().session_code}", response.url)
         self.assertLessEqual(len(self.order().code), wire.VIETQR_MEMO_LIMIT)
+        self.assertIsNone(self.checkout("ESP_0001").context["selected"]["qr"])
+        self.state("alias-1", 2, "QR_DISPLAYED", self.order().session_code)
         self.assertIsNotNone(self.checkout("ESP_0001").context["selected"]["qr"])
         station.charging_enabled = False
         station.save()
@@ -331,6 +372,7 @@ class StationPaymentTests(TransactionTestCase):
         self.state("alias-1", 1)
         self.click_pay()
         pump(self.mqtt)
+        self.state("alias-1", 2, "QR_DISPLAYED", self.order().session_code)
         self.assertIsNotNone(self.checkout("ESP_0001").context["selected"]["qr"])
         old_time = timezone.now() - timedelta(days=1)
         ChargerDevice.objects.filter(device_id="alias-1").update(last_heartbeat_at=old_time)
@@ -339,7 +381,7 @@ class StationPaymentTests(TransactionTestCase):
         self.assertFalse(self.mqtt.publish.called)
         self.assertEqual(self.order().port.device.last_heartbeat_at, old_time)
         response = self.client.get(reverse("myapp:payment_order"),
-                                   {"format": "json", "station": self.stations["ESP_0001"].pk, "pay": 1})
+                                   {"format": "json", "station": self.stations["ESP_0001"].pk, "pay": self.order().session_code})
         self.assertEqual(response.json()["selected"]["status"], "Thiết bị đang offline")
         self.assertIsNone(response.json()["selected"]["qr"])
         self.assertEqual([item["label"] for item in response.json()["stations"]], ["Trụ 01", "Trụ 02"])

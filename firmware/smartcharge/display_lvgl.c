@@ -254,3 +254,18 @@ void display_set_wifi_connected(bool connected)
     charge_test_screen_set_wifi(connected);
     _lock_release(&lvgl_api_lock);
 }
+
+void display_set_station(const char *code)
+{
+    _lock_acquire(&lvgl_api_lock);
+    charge_test_screen_set_station(code);
+    _lock_release(&lvgl_api_lock);
+}
+
+bool display_show_vietqr(const char *payload)
+{
+    _lock_acquire(&lvgl_api_lock);
+    bool shown = charge_test_screen_set_qr(payload);
+    _lock_release(&lvgl_api_lock);
+    return shown;
+}

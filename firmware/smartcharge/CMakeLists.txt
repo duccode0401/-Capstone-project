@@ -8,6 +8,7 @@ idf_component_register(
         "display_lvgl.c"
         "screens/charge_test_screen.c"
         "wifi_mqtt.c"
+        "station_payment.c"
     INCLUDE_DIRS
         "."
         "screens"
@@ -24,6 +25,7 @@ idf_component_register(
         esp_wifi
         esp_event
         esp_netif
+        json
         mbedtls
         nvs_flash
         espressif__esp_lcd_ili9341

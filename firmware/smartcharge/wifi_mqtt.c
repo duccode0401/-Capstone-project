@@ -1,5 +1,6 @@
 #include "wifi_mqtt.h"
 
+#include <stdatomic.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -16,6 +17,8 @@
 #include "sdkconfig.h"
 #include "mqtt_client.h"
 #include "display_lvgl.h"
+#include "station_payment.h"
+#include "esp_netif_sntp.h"
 
 /* ================= DEFINE ================= */
 #define WIFI_CONNECTED_BIT BIT0
@@ -28,17 +31,9 @@ static EventGroupHandle_t s_wifi_event_group;
 static int s_retry_num = 0;
 static const int MAX_RETRY = 5;
 
-/* topic nhận lệnh */
-static const char *MQTT_TOPIC_ORDER =
-    "iot/charge_station/v1/orders";
-
-/* MQTT handle */
-static esp_mqtt_client_handle_t s_mqtt_client = NULL;
-static bool s_mqtt_started = false;
-
-/* ===== MQTT DATA BUFFER (THÊM DUY NHẤT) ===== */
-char g_mqtt_last_msg[128] = {0};
-int  g_mqtt_last_len = 0;
+static _Atomic(esp_mqtt_client_handle_t) s_mqtt_client;
+static bool s_mqtt_started;
+static bool s_sntp_started;
 
 /* ================= WIFI EVENT HANDLER ================= */
 static void wifi_event_handler(void *arg,
@@ -90,6 +85,10 @@ static void wifi_event_handler(void *arg,
         );
 
         // Start MQTT only after DHCP has provided a usable IP address.
+        if (!s_sntp_started) {
+            esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("time.cloudflare.com");
+            s_sntp_started = esp_netif_sntp_init(&config) == ESP_OK;
+        }
         mqtt_app_start();
     }
 }
@@ -163,43 +162,7 @@ static void mqtt_event_handler(void *handler_args,
                                int32_t event_id,
                                void *event_data)
 {
-    esp_mqtt_event_handle_t event = event_data;
-    esp_mqtt_client_handle_t client = event->client;
-
-    switch (event->event_id) {
-
-    case MQTT_EVENT_CONNECTED:
-        ESP_LOGI(MQTT_TAG, "MQTT connected");
-        esp_mqtt_client_subscribe(
-            client,
-            MQTT_TOPIC_ORDER,
-            1
-        );
-        break;
-
-    case MQTT_EVENT_DATA:
-        ESP_LOGI(MQTT_TAG,
-                 "DATA=%.*s",
-                 event->data_len,
-                 event->data);
-
-        /* ===== CHỈ THÊM PHẦN NÀY ===== */
-        int len = event->data_len;
-        if (len >= sizeof(g_mqtt_last_msg))
-            len = sizeof(g_mqtt_last_msg) - 1;
-
-        memcpy(g_mqtt_last_msg, event->data, len);
-        g_mqtt_last_msg[len] = '\0';
-        g_mqtt_last_len = len;
-        break;
-
-    case MQTT_EVENT_DISCONNECTED:
-        ESP_LOGW(MQTT_TAG, "MQTT disconnected");
-        break;
-
-    default:
-        break;
-    }
+    station_payment_mqtt_event(event_data);
 }
 
 /* ================= MQTT START ================= */
@@ -209,37 +172,45 @@ void mqtt_app_start(void)
         return;
     }
 
+    if (strncmp(CONFIG_SC_MQTT_URI, "mqtts://", 8) != 0 ||
+        !CONFIG_SC_MQTT_USER[0] || !CONFIG_SC_MQTT_PASSWORD[0]) {
+        ESP_LOGW(MQTT_TAG, "Configure private MQTT TLS and device credentials");
+        return;
+    }
     const esp_mqtt_client_config_t mqtt_cfg = {
-        .broker.address.uri =
-            "mqtts://broker.hivemq.com:8883",
+        .broker.address.uri = CONFIG_SC_MQTT_URI,
+        .credentials.username = CONFIG_SC_MQTT_USER,
+        .credentials.authentication.password = CONFIG_SC_MQTT_PASSWORD,
+        .buffer.size = 2048,
         .broker.verification.crt_bundle_attach = esp_crt_bundle_attach,
     };
 
-    s_mqtt_client =
-        esp_mqtt_client_init(&mqtt_cfg);
-    if (s_mqtt_client == NULL) {
+    esp_mqtt_client_handle_t client = esp_mqtt_client_init(&mqtt_cfg);
+    if (client == NULL) {
         ESP_LOGE(MQTT_TAG, "Failed to create MQTT client");
         return;
     }
 
     esp_mqtt_client_register_event(
-        s_mqtt_client,
+        client,
         ESP_EVENT_ANY_ID,
         mqtt_event_handler,
         NULL
     );
 
-    esp_err_t err = esp_mqtt_client_start(s_mqtt_client);
+    esp_err_t err = esp_mqtt_client_start(client);
     if (err == ESP_OK) {
+        atomic_store(&s_mqtt_client, client);
         s_mqtt_started = true;
         ESP_LOGI(MQTT_TAG, "MQTT client started after WiFi obtained IP");
     } else {
         ESP_LOGE(MQTT_TAG, "Failed to start MQTT client: %s", esp_err_to_name(err));
+        esp_mqtt_client_destroy(client);
     }
 }
 
 /* ================= OPTIONAL ================= */
 esp_mqtt_client_handle_t wifi_mqtt_get_client(void)
 {
-    return s_mqtt_client;
+    return atomic_load(&s_mqtt_client);
 }
