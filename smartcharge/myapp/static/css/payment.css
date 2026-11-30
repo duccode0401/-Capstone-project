@@ -162,3 +162,37 @@ body {
     padding: 18px;
   }
 }
+
+.station-picker summary {
+  display: block;
+  text-align: center;
+  list-style: none;
+}
+
+.station-picker summary::-webkit-details-marker {
+  display: none;
+}
+
+.station-picker .btn-group:empty {
+  display: none;
+}
+
+.station-result {
+  margin-top: 14px;
+  color: #374151;
+}
+
+.station-result #station-status {
+  margin-bottom: 4px;
+}
+
+.station-result #station-qr {
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+}
+
+.station-picker button:focus-visible,
+.station-picker summary:focus-visible {
+  outline: 2px solid #111827;
+  outline-offset: 3px;
+}

@@ -17,7 +17,7 @@ from django.utils import timezone
 from .iot_services import EVENT_PATTERN, _optional_integer
 from .models import ChargerDevice, DeviceLog, MqttAttempt, MqttReceipt
 from .mqtt_config import ack_topic
-from .device_identity import DEVICE_ID_PATTERN, version_parts
+from .device_identity import DEVICE_ID_PATTERN, ESP_DEVICE_ID, public_device_routes, version_parts
 
 logger = logging.getLogger("smartcharge.mqtt_subscriber")
 MESSAGE_ID = re.compile(r"(?:[a-f0-9]{16}-[a-f0-9]{8}|[a-fA-F0-9]{8}-[a-fA-F0-9]{8})")
@@ -188,7 +188,10 @@ def ingest(client, topic, kind, data, dispatch, *, invalid_json=False):
     valid_id = _matches(MESSAGE_ID, message_id)
     v2 = "protocol_version" in data or "message_id" in data
     public = settings.MQTT_PUBLIC_TEST_MODE
-    safe_route = valid_device and (not public or device == settings.MQTT_PUBLIC_TEST_DEVICE)
+    expected_logical = public_device_routes().get(device) if public and valid_device else None
+    safe_route = valid_device and (not public or (
+        expected_logical is not None and topic == f"iot/charge_station/test/{device}/{kind}"
+    ))
     versioned_kind = kind in WIRE_TYPES
     wire_type = data.get("message_type")
     valid_type = isinstance(wire_type, str) and wire_type in WIRE_TYPES.get(kind, ())
@@ -229,7 +232,7 @@ def ingest(client, topic, kind, data, dispatch, *, invalid_json=False):
                 raise Rejected("INVALID_MESSAGE_ID")
             if not valid_type:
                 raise Rejected("INVALID_MESSAGE_TYPE")
-            if public and data.get("logical_device") != settings.MQTT_PUBLIC_TEST_LOGICAL_DEVICE:
+            if public and data.get("logical_device") != expected_logical:
                 raise Rejected("INVALID_LOGICAL_DEVICE")
             if _optional_integer(data, "uptime_ms", 0, 2**63 - 1) is None:
                 raise Rejected("INVALID_PAYLOAD")
@@ -242,7 +245,7 @@ def ingest(client, topic, kind, data, dispatch, *, invalid_json=False):
             status = "SUCCESS"
             if v2 and versioned_kind:
                 devices = ChargerDevice.objects.select_for_update()
-                if public or device == settings.MQTT_DEVICE_ID:
+                if public or device == settings.MQTT_DEVICE_ID or ESP_DEVICE_ID.fullmatch(device):
                     charger, _ = devices.get_or_create(device_id=device)
                 else:
                     charger = devices.filter(device_id=device).first()

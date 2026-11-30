@@ -29,7 +29,7 @@ def telemetry(device="ESP32_001", *, charging=False):
 @override_settings(
     MQTT_PUBLIC_TEST_MODE=False, MQTT_BROKER="mqtt.example.test", MQTT_USERNAME="backend",
     MQTT_PASSWORD="test-password", SEPAY_WEBHOOK_API_KEY="test-webhook",
-    SEPAY_ACCOUNT_NUMBER="12345", SEPAY_BANK="TCB",
+    SEPAY_ACCOUNT_NUMBER="12345", SEPAY_BANK="TCB", STATION_PAYMENT_MODE="off",
     ALLOWED_HOSTS=["testserver", "firmware.example.test"],
 )
 class SePayWebhookTests(TestCase):

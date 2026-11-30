@@ -9,7 +9,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 
 
-from .device_identity import DEVICE_ID_PATTERN
+from .device_identity import DEVICE_ID_PATTERN, public_device_routes
 
 
 PUBLIC_BROKER_HOSTS = ("broker.emqx.io", "broker.hivemq.com")
@@ -17,18 +17,17 @@ PUBLIC_TEST_BROKER = "broker.emqx.io"
 PUBLIC_TEST_PORT = 8883
 
 
-def public_test_topics():
-    device = settings.MQTT_PUBLIC_TEST_DEVICE
-    if not re.fullmatch(r"SC_TEST_[a-f0-9]{16}", device):
-        raise ValidationError("MQTT_PUBLIC_TEST_DEVICE must be a provisioning alias.")
-    if not DEVICE_ID_PATTERN.fullmatch(settings.MQTT_PUBLIC_TEST_LOGICAL_DEVICE):
-        raise ValidationError("MQTT_PUBLIC_TEST_LOGICAL_DEVICE must be a valid logical Device ID.")
+def public_test_topics(device=None):
+    if device is None:
+        device = settings.MQTT_PUBLIC_TEST_DEVICE
+    if device not in public_device_routes():
+        raise ValidationError("Unexpected MQTT test device.")
     base = f"iot/charge_station/test/{device}"
     return f"{base}/telemetry", f"{base}/logs"
 
 
-def public_test_heartbeat_topic():
-    telemetry, _ = public_test_topics()
+def public_test_heartbeat_topic(device=None):
+    telemetry, _ = public_test_topics(device)
     return telemetry.rsplit("/", 1)[0] + "/heartbeat"
 
 
@@ -36,9 +35,7 @@ def ack_topic(device):
     if not isinstance(device, str) or not DEVICE_ID_PATTERN.fullmatch(device):
         raise ValidationError("Invalid MQTT ACK device.")
     if settings.MQTT_PUBLIC_TEST_MODE:
-        if device != settings.MQTT_PUBLIC_TEST_DEVICE:
-            raise ValidationError("Unexpected public MQTT ACK device.")
-        return public_test_heartbeat_topic().rsplit("/", 1)[0] + "/ack"
+        return public_test_heartbeat_topic(device).rsplit("/", 1)[0] + "/ack"
     return f"iot/charge_station/v1/ack/{device}"
 
 
@@ -53,7 +50,7 @@ def mqtt_connection(*, subscribe_only=False):
         raise ValidationError("MQTT_CA_FILE cannot be loaded. Check the CA path and PEM format.") from exc
 
     if settings.MQTT_PUBLIC_TEST_MODE:
-        public_test_topics()
+        public_device_routes()
         if host.lower().rstrip(".") != PUBLIC_TEST_BROKER or settings.MQTT_PORT != PUBLIC_TEST_PORT:
             raise ValidationError("Public Test Mode requires broker.emqx.io:8883 with TLS verification.")
         return {

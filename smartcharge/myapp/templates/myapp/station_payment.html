@@ -4,32 +4,41 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="refresh" content="5">
   <title>Thanh toán trạm sạc</title>
   <link rel="stylesheet" href="{% static 'css/payment.css' %}">
+  <script src="{% static 'js/station-payment.js' %}" defer></script>
 </head>
 <body>
   <main class="container">
     <h1 class="title">Thanh toán trạm sạc</h1>
     <p class="subtitle">10.000đ mỗi phiên</p>
-    {% if demo %}<p>Chế độ thử nghiệm. Thanh toán và lệnh sạc đang tắt.</p>{% endif %}
-    <ul>
-      {% for station in stations %}
-        <li><a href="?station={{ station.logical }}">{{ station.logical }}</a> · {{ station.status }}</li>
-      {% empty %}
-        <li>Chưa có trụ sạc được cấu hình.</li>
-      {% endfor %}
-    </ul>
-    {% if selected %}
-      <section class="qr-card">
-        <h2>{{ selected.logical }}</h2>
-        <p>{{ selected.status }}</p>
-        {% if selected.qr %}
-          <img class="qr-img" src="data:image/png;base64,{{ selected.qr }}" alt="VietQR thanh toán">
-          <p>Nội dung chuyển khoản <strong>{{ selected.memo }}</strong></p>
-        {% endif %}
-      </section>
-    {% endif %}
+    <details class="station-picker" open>
+      <summary class="start-btn">Chọn trụ sạc</summary>
+      <form method="get" id="station-picker">
+        <div class="btn-group" id="station-buttons">
+          {% for station in stations %}
+            <button type="submit" name="station" value="{{ station.logical }}"
+                    class="amount-btn{% if selected.logical == station.logical %} active{% endif %}"
+                    aria-pressed="{% if selected.logical == station.logical %}true{% else %}false{% endif %}">{{ station.label }}</button>
+          {% endfor %}
+        </div>
+      </form>
+    </details>
+    <section class="qr-card station-result" aria-label="Thanh toán">
+      <p id="station-status" role="status">{% if selected %}{{ selected.status }}{% elif stations %}Chọn một trụ để tiếp tục.{% else %}Chưa có trụ tích hợp sạc.{% endif %}</p>
+      <form method="post" id="station-pay" {% if not selected.can_pay %}hidden{% endif %}>
+        {% csrf_token %}
+        <input type="hidden" name="station" value="{{ selected.logical|default_if_none:'' }}">
+        <button type="submit" class="amount-btn">Thanh toán 10.000đ</button>
+      </form>
+      <div id="station-qr" {% if not selected.qr %}hidden{% endif %}>
+        <div class="qr-wrapper">
+          <img id="station-qr-image" class="qr-img" {% if selected.qr %}src="data:image/png;base64,{{ selected.qr }}"{% endif %} alt="VietQR thanh toán">
+        </div>
+        <p class="qr-hint">Nội dung chuyển khoản</p>
+        <strong id="station-memo">{{ selected.memo|default_if_none:"" }}</strong>
+      </div>
+    </section>
   </main>
 </body>
 </html>

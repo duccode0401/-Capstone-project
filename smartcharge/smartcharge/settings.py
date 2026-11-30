@@ -88,6 +88,7 @@ WSGI_APPLICATION = 'smartcharge.wsgi.application'
 MQTT_PUBLIC_TEST_MODE = os.environ.get("MQTT_PUBLIC_TEST_MODE", "true").strip().lower() == "true"
 MQTT_DEVICE_ID = os.environ.get("MQTT_DEVICE_ID", "ESP32_001").strip()
 MQTT_PUBLIC_TEST_DEVICE = os.environ.get("MQTT_PUBLIC_TEST_DEVICE", "").strip()
+MQTT_PUBLIC_TEST_EXTRA_DEVICES = os.environ.get("MQTT_PUBLIC_TEST_EXTRA_DEVICES", "{}")
 MQTT_PUBLIC_TEST_LOGICAL_DEVICE = os.environ.get("MQTT_PUBLIC_TEST_LOGICAL_DEVICE", MQTT_DEVICE_ID).strip()
 
 DATABASES = {
@@ -156,7 +157,7 @@ MQTT_CA_FILE = os.environ.get("MQTT_CA_FILE", "").strip()
 SEPAY_WEBHOOK_API_KEY = os.environ.get("SEPAY_WEBHOOK_API_KEY", "")
 SEPAY_ACCOUNT_NUMBER = os.environ.get("SEPAY_ACCOUNT_NUMBER", "")
 SEPAY_BANK = os.environ.get("SEPAY_BANK", "")
-STATION_PAYMENT_MODE = os.environ.get("STATION_PAYMENT_MODE", "off").strip().lower()
+STATION_PAYMENT_MODE = os.environ.get("STATION_PAYMENT_MODE", "demo").strip().lower()
 STATION_PAYMENT_ROUTES = os.environ.get("STATION_PAYMENT_ROUTES", "{}")
 STATION_PAYMENT_BANK_BIN = os.environ.get("STATION_PAYMENT_BANK_BIN", "").strip()
 STATION_PAYMENT_MQTT_BROKER = os.environ.get("STATION_PAYMENT_MQTT_BROKER", "").strip()

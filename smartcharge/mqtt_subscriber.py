@@ -16,6 +16,7 @@ from django.core.exceptions import ValidationError
 from django.db import DatabaseError, close_old_connections, transaction
 from django.utils import timezone
 
+from myapp.device_identity import public_device_routes
 from myapp.iot_services import process_device_log, process_telemetry
 from myapp.models import ChargerDevice, ChargingSession
 from myapp.mqtt_config import mqtt_connection, public_test_heartbeat_topic, public_test_topics
@@ -125,7 +126,8 @@ def mark_session_done(device_id, port_no):
 
 def _subscriptions():
     if settings.MQTT_PUBLIC_TEST_MODE:
-        return [(topic, 1) for topic in (*public_test_topics(), public_test_heartbeat_topic())]
+        return [(topic, 1) for device in public_device_routes()
+                for topic in (*public_test_topics(device), public_test_heartbeat_topic(device))]
     return SUBSCRIPTIONS
 
 
@@ -153,10 +155,8 @@ def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
 
 
 def _dispatch_public_test(topic, data):
-    telemetry, logs = public_test_topics()
-    device = settings.MQTT_PUBLIC_TEST_DEVICE
-    if not isinstance(data, dict) or data.get("device") != device:
-        raise ValidationError("Unexpected MQTT test device.")
+    device = data["device"]
+    telemetry, logs = public_test_topics(device)
     if topic == telemetry and data.get("charging") is False and data.get("status") == "IDLE":
         sample = {key: data.get(key) for key in PUBLIC_MEASUREMENTS}
         if "firmware_version" in data:

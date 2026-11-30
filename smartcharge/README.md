@@ -59,4 +59,4 @@ WhiteNoise serves collected CSS/JavaScript when `DEBUG=false`. Subscriber reconn
 
 ## Per-station VietQR checkout
 
-Open `/payment/order/` to view configured stations and their 10,000 VND price. The example environment uses `STATION_PAYMENT_MODE=demo`, which shows the checkout without payment or relay traffic. The `live` mode requires private MQTT with TLS and ACLs, matching ESP32 firmware, and SePay. Public monitoring uses its existing broker and topics. See [setup and testing](WEB_BUILD_GUIDE.md#thanh-toán-vietqr-theo-trụ) and the [shared MQTT payment contract](../MQTT_PAYMENT_PROTOCOL.md).
+Open `/payment/order/` to select a station enabled in Django Admin. Customers can request a 10,000 VND QR when the station's device is online, reports firmware 2.10, and sends a signed READY state. Demo mode shows the station list and status. Live mode requires private MQTT, compatible firmware and SePay. See the [setup and testing guide](WEB_BUILD_GUIDE.md#thanh-toán-vietqr-theo-trụ) and [MQTT payment contract](../MQTT_PAYMENT_PROTOCOL.md).

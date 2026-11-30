@@ -61,6 +61,22 @@ class ChargerDevice(models.Model):
         return self.display_label
 
 
+class ChargingStation(models.Model):
+    name = models.CharField("Tên trụ", max_length=100)
+    device = models.OneToOneField(
+        ChargerDevice, verbose_name="Thiết bị", null=True, blank=True,
+        on_delete=models.PROTECT, related_name="station",
+    )
+    charging_enabled = models.BooleanField("Tích hợp sạc", default=False)
+
+    class Meta:
+        verbose_name = "Trụ sạc"
+        verbose_name_plural = "Trụ sạc"
+
+    def __str__(self):
+        return self.name
+
+
 class ChargingSession(models.Model):
     """
     Mỗi lần người dùng nạp tiền/sạc là 1 session

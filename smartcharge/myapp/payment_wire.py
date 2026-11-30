@@ -18,6 +18,7 @@ FIELDS = {
     "ack": ("acked_message_id", "acked_type", "status"),
 }
 SESSION = re.compile(r"[A-F0-9]{8}")
+VIETQR_MEMO_LIMIT = 25
 ENERGY = re.compile(r"(?:0|[1-9][0-9]{0,8})\.[0-9]{3}")
 
 
@@ -68,8 +69,13 @@ def verified(key, kind, data, routing, logical, now):
     return hmac.compare_digest(data["signature"], signature(key, kind, data))
 
 
+def valid_memo(memo):
+    return (isinstance(memo, str) and 0 < len(memo) <= VIETQR_MEMO_LIMIT
+            and bool(re.fullmatch(r"[A-Z0-9_]+", memo)))
+
+
 def vietqr(bin_code, account, amount, memo):
-    if not re.fullmatch(r"[A-Z0-9]{1,25}", memo):
+    if not valid_memo(memo):
         raise ValueError("Invalid VietQR transfer memo")
     def tlv(tag, value):
         return f"{tag}{len(value.encode('ascii')):02d}{value}"

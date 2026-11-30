@@ -12,7 +12,7 @@ from django.utils import timezone
 
 from mqtt_subscriber import (
     MQTT_TOPIC_HEARTBEAT, MQTT_TOPIC_LOGS, MQTT_TOPIC_STATUS, MQTT_TOPIC_TELEMETRY,
-    on_connect, on_message, on_publish,
+    _subscriptions, on_connect, on_message, on_publish,
 )
 
 from .models import (
@@ -114,6 +114,40 @@ class MqttV2Tests(TransactionTestCase):
             "DEVICE_RESTARTED", "INFO", 10059,
         ))
         self.assertIn("Mã reset: 1", event.message)
+
+    @override_settings(
+        MQTT_PUBLIC_TEST_MODE=True, MQTT_PUBLIC_TEST_DEVICE="SC_TEST_0123456789abcdef",
+        MQTT_PUBLIC_TEST_LOGICAL_DEVICE="ESP32_001",
+        MQTT_PUBLIC_TEST_EXTRA_DEVICES='{"SC_TEST_fedcba9876543210":"ESP32_002"}',
+        STATION_PAYMENT_MODE="demo",
+    )
+    def test_public_heartbeats_register_devices_without_creating_stations(self):
+        payment_url = reverse("myapp:payment_order")
+        first, second = "SC_TEST_0123456789abcdef", "SC_TEST_fedcba9876543210"
+        topics = _subscriptions()
+        self.assertEqual(len(topics), 6)
+        self.assertIn((public_test_heartbeat_topic(second), 1), topics)
+        self.assertEqual(self.client.get(payment_url, {"format": "json"}).json()["stations"], [])
+        self.receive(public_test_heartbeat_topic(first), self.heartbeat(device=first, logical_device="ESP32_001"))
+        self.assertEqual([item["label"] for item in self.client.get(
+            payment_url, {"format": "json"},
+        ).json()["stations"]], [])
+
+        second_heartbeat = self.heartbeat(device=second, logical_device="ESP32_002")
+        self.receive(public_test_heartbeat_topic(first), second_heartbeat)
+        self.assertFalse(ChargerDevice.objects.filter(device_id=second).exists())
+        self.receive(public_test_heartbeat_topic(second), second_heartbeat)
+        self.assertEqual(self.mqtt.publish.call_args.args[0],
+                         f"iot/charge_station/test/{second}/ack")
+        self.assertEqual([item["label"] for item in self.client.get(
+            payment_url, {"format": "json"},
+        ).json()["stations"]], [])
+
+    def test_private_heartbeat_enrolls_new_esp_device(self):
+        self.receive(MQTT_TOPIC_HEARTBEAT, self.heartbeat(device="ESP_0001"))
+        device = ChargerDevice.objects.get(device_id="ESP_0001")
+        self.assertIsNotNone(device.last_heartbeat_at)
+        self.assertFalse(hasattr(device, "station"))
 
     def test_telemetry_duplicate_and_conflict(self):
         original = self.envelope("telemetry", **telemetry())

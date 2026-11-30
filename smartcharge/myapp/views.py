@@ -25,6 +25,7 @@ from django.utils.dateparse import parse_datetime
 from django.db.models import Q
 
 
+from .device_identity import device_is_online
 from .models import (
     ChargingSession,
     ChargerDevice,
@@ -391,19 +392,13 @@ def _device_snapshot(device, now):
     health = device.mqtt_health
     if health.get("mode") in {"HEADLESS", "RECOVERY"}:
         telemetry = None
-    activity = device.last_heartbeat_at or device.last_seen_at
-    stale = (
-        not activity
-        or activity
-        < now - timedelta(seconds=settings.DEVICE_STALE_SECONDS)
-    )
     return {
         "device_id": device.logical_id,
         "routing_id": device.device_id,
         "display_label": device.display_label,
         "rx_count": device.mqtt_success_count + device.mqtt_failed_count + device.mqtt_duplicate_count,
         "name": device.name,
-        "online": not stale,
+        "online": device_is_online(device, now),
         "firmware_version": (
             (health.get("firmware_version") if health.get("mode") == "RECOVERY" else device.running_version)
             or (telemetry.firmware_version if telemetry else "") or "—"

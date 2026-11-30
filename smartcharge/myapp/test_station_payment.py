@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import zxingcpp
 from PIL import Image
+from django.contrib.auth import get_user_model
 from django.db import OperationalError, close_old_connections
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.urls import reverse
@@ -18,12 +19,12 @@ from django.utils import timezone
 from mqtt_subscriber import mark_session_done, on_payment_message
 
 from . import payment_wire as wire
-from .models import ChargerDevice, ChargerPort, PaymentOrder, StationTransfer
+from .models import ChargerDevice, ChargerPort, ChargingStation, PaymentOrder, StationTransfer
 from .station_payment import VIETNAM, prepare_order, pump
 
 KEY = "01" * 32
-KEYS = {"ESP32_001": KEY, "ESP32_002": "02" * 32}
-ROUTES = {"ESP32_001": "alias-1", "ESP32_002": "alias-2"}
+KEYS = {"ESP_0001": KEY, "ESP32_002": "02" * 32}
+ROUTES = {"ESP_0001": "alias-1", "ESP32_002": "alias-2"}
 
 
 @override_settings(
@@ -39,11 +40,16 @@ class StationPaymentTests(TransactionTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.mqtt = Mock()
-        self.port_ids = {
-            alias: ChargerPort.objects.create(
-                device=ChargerDevice.objects.create(device_id=alias), port_no=1,
-            ).pk for alias in ROUTES.values()
-        }
+        self.port_ids = {}
+        self.stations = {}
+        for index, (logical, alias) in enumerate(ROUTES.items(), 1):
+            device = ChargerDevice.objects.create(
+                device_id=alias, last_heartbeat_at=timezone.now(),
+                mqtt_health={"firmware_version": "2.10"},
+            )
+            self.stations[logical] = ChargingStation.objects.create(
+                name=f"Trụ {index:02d}", device=device, charging_enabled=True,
+            )
 
     def receive(self, alias, kind, payload):
         on_payment_message(self.mqtt, None, SimpleNamespace(
@@ -58,10 +64,16 @@ class StationPaymentTests(TransactionTestCase):
                "expires_at": int(timezone.now().timestamp()) + 60, **fields},
         )
         self.receive(alias, kind, payload)
+        port = ChargerPort.objects.filter(device__device_id=alias, port_no=1).first()
+        if port:
+            self.port_ids[alias] = port.pk
         return payload
 
     def checkout(self, logical):
-        return self.client.get(reverse("myapp:payment_order"), {"station": logical})
+        return self.client.get(reverse("myapp:payment_order"), {"station": self.stations[logical].pk, "pay": 1})
+
+    def click_pay(self, logical="ESP_0001"):
+        return self.client.post(reverse("myapp:payment_order"), {"station": self.stations[logical].pk})
 
     def order(self, alias="alias-1"):
         return PaymentOrder.objects.get(port_id=self.port_ids[alias], station_active=True)
@@ -82,10 +94,41 @@ class StationPaymentTests(TransactionTestCase):
             HTTP_AUTHORIZATION="Apikey mock-webhook",
         )
 
+    def test_admin_creates_and_enables_station_for_new_device(self):
+        self.client.force_login(get_user_model().objects.create_superuser("admin"))
+        station_add = reverse("admin:myapp_chargingstation_add")
+        response = self.client.post(station_add, {"name": "Trụ mới"})
+        self.assertEqual(response.status_code, 302)
+        station = ChargingStation.objects.get(name="Trụ mới")
+
+        device_add = reverse("admin:myapp_chargerdevice_add")
+        response = self.client.post(device_add, {
+            "name": "ESP mới", "device_id": "ESP_0003", "station": station.pk,
+        })
+        self.assertEqual(response.status_code, 302)
+        station.refresh_from_db()
+        self.assertEqual(station.device.device_id, "ESP_0003")
+        self.assertFalse(station.charging_enabled)
+        self.assertIsNone(ChargerPort.objects.filter(device=station.device).first())
+
+        station_change = reverse("admin:myapp_chargingstation_change", args=[station.pk])
+        response = self.client.post(station_change, {
+            "name": station.name, "device": station.device_id, "charging_enabled": "on",
+        })
+        self.assertEqual(response.status_code, 302)
+        response = self.client.get(reverse("myapp:payment_order"), {"station": station.pk})
+        self.assertContains(response, station.name)
+        self.assertContains(response, "Thiết bị đang offline")
+        self.assertIsNone(response.context["selected"]["qr"])
+
     def test_separate_stations_and_identical_mqtt_and_web_qr(self):
         self.state("alias-1", 1)
         self.state("alias-2", 1)
         self.mqtt.reset_mock()
+        pump(self.mqtt)
+        self.assertEqual(PaymentOrder.objects.count(), 0)
+        for logical in self.stations:
+            self.click_pay(logical)
         pump(self.mqtt)
         self.assertEqual(PaymentOrder.objects.count(), 2)
         self.assertEqual(self.mqtt.publish.call_count, 2)
@@ -108,6 +151,7 @@ class StationPaymentTests(TransactionTestCase):
 
     def test_webhook_reconciliation_and_transaction_idempotency(self):
         self.state("alias-1", 1)
+        self.click_pay()
         pump(self.mqtt)
         order = self.order()
         cases = {
@@ -128,6 +172,7 @@ class StationPaymentTests(TransactionTestCase):
 
     def test_valid_transfer_while_offline_locks_order_for_reconciliation(self):
         self.state("alias-1", 1)
+        self.click_pay()
         pump(self.mqtt)
         order = self.order()
         port = order.port
@@ -143,13 +188,15 @@ class StationPaymentTests(TransactionTestCase):
         pump(self.mqtt)
         self.assertFalse(self.mqtt.publish.called)
         self.assertEqual(self.order().pk, order.pk)
-        self.assertIsNone(self.checkout("ESP32_001").context["selected"]["qr"])
+        self.assertIsNone(self.checkout("ESP_0001").context["selected"]["qr"])
 
     def test_expired_order_never_pays_a_replacement(self):
         self.state("alias-1", 1)
+        self.click_pay()
         pump(self.mqtt)
         expired = self.order()
         PaymentOrder.objects.filter(pk=expired.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
+        self.click_pay()
         pump(self.mqtt)
         self.assertNotEqual(expired.pk, self.order().pk)
         self.assertEqual(self.transfer(expired, 99).status_code, 200)
@@ -158,6 +205,7 @@ class StationPaymentTests(TransactionTestCase):
 
     def test_durable_retry_ack_is_not_state_sync_and_duplicate_done(self):
         self.state("alias-1", 1)
+        self.click_pay()
         pump(self.mqtt)
         order = self.order()
         self.state("alias-1", 2, "QR_DISPLAYED", order.session_code, kind="sync")
@@ -174,7 +222,7 @@ class StationPaymentTests(TransactionTestCase):
         for call in fresh_mqtt_client.publish.call_args_list:
             self.assertEqual(json.loads(call.args[1]), order.start_command)
         ack = wire.signed(
-            bytes.fromhex(KEY), "ack", "alias-1", "ESP32_001", acked_type="start",
+            bytes.fromhex(KEY), "ack", "alias-1", "ESP_0001", acked_type="start",
             acked_message_id=order.start_command["message_id"], status="SUCCESS",
         )
         self.receive("alias-1", "ack", ack)
@@ -188,6 +236,10 @@ class StationPaymentTests(TransactionTestCase):
         pump(self.mqtt)
         order.refresh_from_db()
         self.assertEqual(order.session.status, "done")
+        self.assertFalse(PaymentOrder.objects.filter(station_active=True).exists())
+        self.state("alias-1", 5, "READY")
+        self.click_pay()
+        pump(self.mqtt)
         self.assertNotEqual(order.pk, self.order().pk)
 
     def test_two_workers_and_customers_reuse_single_order(self):
@@ -210,11 +262,12 @@ class StationPaymentTests(TransactionTestCase):
         self.assertEqual(PaymentOrder.objects.count(), 1)
         for result in results:
             self.assertIn(result, (None, self.order().pk))
-        self.assertEqual(self.checkout("ESP32_001").context["selected"]["memo"],
-                         self.checkout("ESP32_001").context["selected"]["memo"])
+        self.assertEqual(self.checkout("ESP_0001").context["selected"]["memo"],
+                         self.checkout("ESP_0001").context["selected"]["memo"])
 
     def test_rejects_bad_signature_wrong_session_and_stale_sequence(self):
         ready = self.state("alias-1", 2)
+        self.click_pay()
         pump(self.mqtt)
         order = self.order()
         self.transfer(order, 77)
@@ -231,7 +284,7 @@ class StationPaymentTests(TransactionTestCase):
 
     @override_settings(
         MQTT_PUBLIC_TEST_MODE=True, MQTT_PUBLIC_TEST_DEVICE="SC_TEST_0123456789abcdef",
-        MQTT_PUBLIC_TEST_LOGICAL_DEVICE="ESP32_001", MQTT_BROKER="broker.emqx.io",
+        MQTT_PUBLIC_TEST_LOGICAL_DEVICE="ESP_0001", MQTT_BROKER="broker.emqx.io",
         STATION_PAYMENT_MQTT_BROKER="private-payment.example",
         STATION_PAYMENT_MQTT_USERNAME="payment-backend",
         STATION_PAYMENT_MQTT_PASSWORD="mock-password",
@@ -243,6 +296,7 @@ class StationPaymentTests(TransactionTestCase):
         self.assertTrue(all("/test/" in topic for topic, _ in _subscriptions()))
         self.assertEqual(mqtt_connection()["hostname"], "private-payment.example")
         self.state("alias-1", 1)
+        self.click_pay()
         pump(self.mqtt)
         self.assertTrue(self.order().qr_command)
 
@@ -254,14 +308,52 @@ class StationPaymentTests(TransactionTestCase):
         self.assertFalse(self.mqtt.publish.called)
         self.assertEqual(PaymentOrder.objects.count(), 0)
 
+    def test_qr_requires_payment_click_and_matching_firmware(self):
+        self.state("alias-1", 1)
+        station = self.stations["ESP_0001"]
+        response = self.client.get(reverse("myapp:payment_order"), {"station": station.pk})
+        self.assertTrue(response.context["selected"]["can_pay"])
+        self.assertIsNone(response.context["selected"]["qr"])
+
+        ChargerDevice.objects.filter(pk=station.device_id).update(mqtt_health={"firmware_version": "2.9"})
+        self.click_pay()
+        self.assertEqual(PaymentOrder.objects.count(), 0)
+        self.assertContains(self.checkout("ESP_0001"), "Thiết bị cần firmware 2.10")
+
+        ChargerDevice.objects.filter(pk=station.device_id).update(mqtt_health={"firmware_version": "2.10"})
+        self.assertIn("pay=1", self.click_pay().url)
+        self.assertLessEqual(len(self.order().code), wire.VIETQR_MEMO_LIMIT)
+        self.assertIsNotNone(self.checkout("ESP_0001").context["selected"]["qr"])
+        station.charging_enabled = False
+        station.save()
+        self.assertIsNone(self.checkout("ESP_0001").context["selected"])
+
+    def test_timeout_hides_qr_and_stops_republish(self):
+        self.state("alias-1", 1)
+        self.click_pay()
+        pump(self.mqtt)
+        self.assertIsNotNone(self.checkout("ESP_0001").context["selected"]["qr"])
+        old_time = timezone.now() - timedelta(days=1)
+        ChargerDevice.objects.filter(device_id="alias-1").update(last_heartbeat_at=old_time)
+        self.mqtt.reset_mock()
+        pump(self.mqtt)
+        self.assertFalse(self.mqtt.publish.called)
+        self.assertEqual(self.order().port.device.last_heartbeat_at, old_time)
+        response = self.client.get(reverse("myapp:payment_order"),
+                                   {"format": "json", "station": self.stations["ESP_0001"].pk, "pay": 1})
+        self.assertEqual(response.json()["selected"]["status"], "Thiết bị đang offline")
+        self.assertIsNone(response.json()["selected"]["qr"])
+        self.assertEqual([item["label"] for item in response.json()["stations"]], ["Trụ 01", "Trụ 02"])
+
     @override_settings(STATION_PAYMENT_MODE="demo", MQTT_PUBLIC_TEST_MODE=True)
     def test_demo_has_no_bank_or_mqtt_control(self):
         pump(self.mqtt)
         self.assertFalse(self.mqtt.publish.called)
         self.assertEqual(PaymentOrder.objects.count(), 0)
-        response = self.checkout("ESP32_001")
+        response = self.checkout("ESP_0001")
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.context["demo"])
+        self.assertContains(response, "Trụ chưa sẵn sàng")
+        self.assertNotContains(response, "Thử nghiệm")
         webhook_url = reverse("myapp:sepay_webhook")
         self.assertEqual(self.client.post(webhook_url).status_code, 404)
 

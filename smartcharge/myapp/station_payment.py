@@ -17,17 +17,24 @@ import qrcode
 from django.conf import settings
 from django.db import DatabaseError, transaction
 from django.http import HttpResponse, JsonResponse
-from django.shortcuts import render
+from django.shortcuts import redirect, render
+from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
 
 from . import payment_wire as wire
-from .models import ChargerPort, ChargingSession, MqttReceipt, PaymentOrder, StationTransfer
+from .device_identity import device_is_online
+from .models import (
+    ChargerPort, ChargingSession, ChargingStation, MqttReceipt, PaymentOrder, StationTransfer,
+)
 from .mqtt_config import PUBLIC_BROKER_HOSTS
 
 AMOUNT = 10000
+STATION_ID = re.compile(r"(?:ESP32_[0-9]{3}|ESP_[0-9]{4})")
+REQUIRED_FIRMWARE = "2.10"
 ORDER_LIFETIME = timedelta(minutes=10)
 MEMO = re.compile(r"(?<![A-Z0-9_])ESP[0-9]{3}_10000_[0-9]{8}_[A-F0-9]{8}(?![A-Z0-9_])")
+CURRENT_MEMO = re.compile(r"(?<![A-Z0-9_])(?:ESP32_[0-9]{3}|ESP[0-9]{4})_10000_[A-F0-9]{8}(?![A-Z0-9_])")
 SHORT_MEMO = re.compile(r"(?<![A-Z0-9_])(ESP[0-9]{3})([0-9]{8})([A-F0-9]{8})(?![A-Z0-9_])")
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 logger = logging.getLogger(__name__)
@@ -39,7 +46,7 @@ def routes():
     except ValueError:
         return {}
     if not isinstance(mapping, dict) or any(
-        not re.fullmatch(r"ESP32_[0-9]{3}", logical)
+        not STATION_ID.fullmatch(logical)
         or not isinstance(route, str)
         or not re.fullmatch(r"[A-Za-z0-9_.-]{1,31}", route)
         for logical, route in mapping.items()
@@ -125,30 +132,67 @@ def _command(station_port, logical, key, kind, order, **fields):
     )
 
 
+def _payment_memo(logical, session_code):
+    prefix = logical if logical.startswith("ESP32_") else logical.replace("_", "")
+    return f"{prefix}_{AMOUNT}_{session_code}"
+
+
+def _reported_firmware(device):
+    if device.last_heartbeat_at:
+        if device.mqtt_health.get("mode") == "RECOVERY":
+            return ""
+        return device.mqtt_health.get("firmware_version") or device.running_version
+    return device.telemetry.order_by("-received_at", "-pk").values_list(
+        "firmware_version", flat=True,
+    ).first() or device.running_version
+
+
+def _available(device, now):
+    return (device_is_online(device, now)
+            and _reported_firmware(device) == REQUIRED_FIRMWARE
+            and ChargingStation.objects.filter(device=device, charging_enabled=True).exists())
+
+
+def _payable_qr(order):
+    memo = order.qr_command.get("payment_content")
+    return memo == order.code and wire.valid_memo(memo)
+
+
+def _busy(device):
+    return ChargingSession.objects.filter(device=device, port_no=1,
+                                           status__in=("paid", "waiting", "assigned", "charging")).exists()
+
+
+def _ready(port, now):
+    return (device_is_online(port.device, now) and _fresh(port, now)
+            and port.payment_state.get("status") in {"READY", "QR_DISPLAYED"})
+
+
 @transaction.atomic
 def prepare_order(port_id, now):
     port = ports().select_for_update().select_related("device").get(pk=port_id)
     order = _active(port)
-    if order and (order.session_id or order.expires_at > now):
-        return order
+    if not _available(port.device, now) or not _ready(port, now) or _busy(port.device):
+        return None
+    if order and order.session_id:
+        return None
+    if order and order.expires_at > now:
+        return order if _payable_qr(order) else None
     if order:
         order.station_active = False
         order.save(update_fields=["station_active"])
-    if not _fresh(port, now) or port.payment_state.get("status") != "READY":
-        return None
-    if ChargingSession.objects.filter(device=port.device, port_no=1,
-                                      status__in=("assigned", "charging")).exists():
+    if port.payment_state.get("status") != "READY":
         return None
     logical = routes()[port.device.device_id]
     key = device_key(logical)
     if not key:
         return None
     session_code = secrets.token_hex(4).upper()
-    station = f"ESP{logical[-3:]}"
-    date = now.astimezone(VIETNAM).strftime("%d%m%Y")
-    memo = f"{station}{date}{session_code}"
+    memo = _payment_memo(logical, session_code)
+    if not wire.valid_memo(memo):
+        return None
     order = PaymentOrder(
-        port=port, code=f"{station}_{AMOUNT}_{date}_{session_code}",
+        port=port, code=memo,
         session_code=session_code, amount_vnd=AMOUNT,
         expires_at=now + ORDER_LIFETIME, station_active=True,
     )
@@ -165,15 +209,19 @@ def prepare_order(port_id, now):
 
 @transaction.atomic
 def _publish_pending(client, port_id, now):
-    port = ports().select_for_update().get(pk=port_id)
+    port = ports().select_for_update().select_related("device").get(pk=port_id)
     order = _active(port)
-    if order is None or order.command_ack:
+    if order is None or order.command_ack or not device_is_online(port.device, now):
         return
     kind = "start" if order.session_id else "qr"
     data = order.start_command if order.session_id else order.qr_command
     if not data or data["expires_at"] <= int(now.timestamp()):
         return
-    if order.session_id and order.session.status != "assigned":
+    if order.session_id:
+        if order.session.status != "assigned" or not _ready(port, now):
+            return
+    elif (not _available(port.device, now) or not _payable_qr(order)
+          or not _ready(port, now) or _busy(port.device)):
         return
     routing = order.port.device.device_id
     logical = routes().get(routing)
@@ -195,7 +243,6 @@ def pump(client):
     for port_id in port_ids:
         try:
             now = timezone.now()
-            prepare_order(port_id, now)
             _publish_pending(client, port_id, now)
         except (DatabaseError, ChargerPort.DoesNotExist):
             logger.warning("Station payment dispatch deferred for port %s", port_id)
@@ -233,7 +280,7 @@ def _state(port, order, data, kind, now):
             order.station_active = False
             order.save(update_fields=["station_active"])
 
-    state.update(status="READY" if status == "DONE" else status,
+    state.update(status=status,
                  seen=int(now.timestamp()), in_seq=data["seq"], energy_wh=data["energy_wh"])
     if kind == "sync" and order and status in {"READY", "QR_DISPLAYED"}:
         order.command_ack = ""
@@ -244,7 +291,14 @@ def _state(port, order, data, kind, now):
 
 @transaction.atomic
 def _apply(routing, kind, data, now):
-    port = ports().select_for_update().get(device__device_id=routing)
+    port = ports().select_for_update().filter(device__device_id=routing).first()
+    if port is None:
+        station = ChargingStation.objects.filter(device__device_id=routing).first()
+        if station is None or kind not in {"state", "sync"} or data["status"] != "READY":
+            return
+        port, _ = ChargerPort.objects.select_for_update().get_or_create(device_id=station.device_id, port_no=1)
+        if not port.is_active:
+            return
     order = _active(port)
     if kind == "ack":
         if not order:
@@ -299,14 +353,17 @@ def reconcile(event, now):
             or event.get("transferType") != "in"
             or event.get("accountNumber") != settings.SEPAY_ACCOUNT_NUMBER):
         return JsonResponse({"success": False}, status=400)
-    matches = set()
+    full_matches = set()
+    shortened_matches = set()
     for field in ("content", "code"):
         value = event.get(field)
         if isinstance(value, str):
             value = value.upper()
-            matches.update(MEMO.findall(value))
-            matches.update(f"{station}_{AMOUNT}_{date}_{code}"
+            full_matches.update(MEMO.findall(value))
+            full_matches.update(CURRENT_MEMO.findall(value))
+            shortened_matches.update(f"{station}_{AMOUNT}_{date}_{code}"
                            for station, date, code in SHORT_MEMO.findall(value))
+    matches = full_matches | shortened_matches
     code = next(iter(matches)) if len(matches) == 1 else ""
     order = PaymentOrder.objects.filter(code=code, session_code__isnull=False).first() if code else None
     if order:
@@ -333,16 +390,16 @@ def reconcile(event, now):
             paid_at and paid_at >= order.expires_at
         ):
             receipt.result = "LATE"
+        elif code not in full_matches or not _payable_qr(order):
+            receipt.result = "MEMO_REVIEW"
         elif not paid_at or not (order.expires_at - ORDER_LIFETIME).replace(microsecond=0) <= paid_at <= now:
             receipt.result = "INVALID_BANK_TIME"
         else:
             can_start = (
-                port.is_active and _fresh(port, now) and key is not None
-                and port.payment_state.get("status") in {"READY", "QR_DISPLAYED"}
+                port.is_active and _available(port.device, now) and _ready(port, now) and key is not None
                 and order.qr_command.get("device") == port.device.device_id
                 and order.qr_command.get("logical_device") == logical
-                and not ChargingSession.objects.filter(device=port.device, port_no=1,
-                                                       status__in=("assigned", "charging")).exists()
+                and not _busy(port.device)
             )
             order.session = ChargingSession.objects.create(
                 device=port.device, port_no=1, amount_vnd=AMOUNT, status="assigned" if can_start else "paid",
@@ -365,44 +422,72 @@ def reconcile(event, now):
     return JsonResponse({"success": True})
 
 
+def _selected_station(station, configured, now, show_qr):
+    result = {"logical": str(station.pk), "status": "Trụ chưa sẵn sàng",
+              "qr": None, "memo": None, "can_pay": False}
+    device = station.device
+    if not device_is_online(device, now):
+        result["status"] = "Thiết bị đang offline"
+        return result
+    if _reported_firmware(device) != REQUIRED_FIRMWARE:
+        result["status"] = f"Thiết bị cần firmware {REQUIRED_FIRMWARE}"
+        return result
+    logical = configured.get(device.device_id)
+    if not live() or not device_key(logical):
+        return result
+    port = ports().filter(device=device).first()
+    if port is None:
+        return result
+    order = _active(port)
+    if order and order.session_id:
+        if order.session.status == "charging":
+            result["status"] = "Đang sạc"
+        elif (order.command_ack == "FAILED" or port.payment_state.get("status") in {"ABORTED", "ERROR"}
+              or order.start_command.get("expires_at", 0) <= int(now.timestamp())):
+            result["status"] = "Vui lòng liên hệ hỗ trợ để kiểm tra thanh toán"
+        else:
+            result["status"] = "Đang chờ thiết bị"
+    elif _ready(port, now) and not _busy(device):
+        payable = order and order.expires_at > now and _payable_qr(order)
+        result["can_pay"] = bool(payable or port.payment_state.get("status") == "READY")
+        if payable and show_qr:
+            image = io.BytesIO()
+            qrcode.make(order.qr_command["qr_payload"]).save(image, format="PNG")
+            result.update(status="Chờ thanh toán", qr=base64.b64encode(image.getvalue()).decode("ascii"),
+                          memo=order.code, can_pay=False)
+        elif result["can_pay"]:
+            result["status"] = "Sẵn sàng thanh toán"
+    return result
+
+
 @never_cache
 def checkout(request):
-    if request.method not in {"GET", "HEAD"}:
-        return HttpResponse(status=405, headers={"Allow": "GET, HEAD"})
-    stations = []
+    if request.method not in {"GET", "HEAD", "POST"}:
+        return HttpResponse(status=405, headers={"Allow": "GET, HEAD, POST"})
     now = timezone.now()
-    enabled = live()
-    configured_routes = routes()
-    for port in ports().select_related("device"):
-        order = _active(port) if enabled else None
-        status = "Offline" if enabled else "Thử nghiệm"
-        qr = memo = None
-        if enabled and _fresh(port, now) and device_key(configured_routes[port.device.device_id]):
-            if order and order.session_id:
-                status = "Đang chờ trụ xác nhận"
-                if order.session.status == "charging":
-                    status = "Đang sạc"
-                if port.payment_state.get("status") in {"ABORTED", "ERROR"} or order.command_ack == "FAILED" or (
-                    order.session.status == "assigned" and order.start_command["expires_at"] <= int(now.timestamp())
-                ):
-                    status = "Cần đối soát"
-            elif (order and order.expires_at > now
-                  and port.payment_state.get("status") in {"READY", "QR_DISPLAYED"}):
-                status = "Chờ thanh toán"
-                if configured_routes[port.device.device_id] == request.GET.get("station"):
-                    image = io.BytesIO()
-                    qrcode.make(order.qr_command["qr_payload"]).save(image, format="PNG")
-                    qr = base64.b64encode(image.getvalue()).decode("ascii")
-                    memo = order.qr_command["payment_content"]
-            elif port.payment_state.get("status") in {"READY", "QR_DISPLAYED"}:
-                status = "Sẵn sàng"
-        stations.append(dict(logical=configured_routes[port.device.device_id], status=status, qr=qr, memo=memo))
-    if not enabled:
-        known = {item["logical"] for item in stations}
-        stations.extend(dict(logical=logical, status="Thử nghiệm")
-                        for logical in configured_routes.values() if logical not in known)
-    stations.sort(key=lambda item: item["logical"])
-    selected = next((item for item in stations if item["logical"] == request.GET.get("station")), None)
-    return render(request, "myapp/station_payment.html", {
-        "stations": stations, "selected": selected, "demo": not enabled,
-    })
+    configured = routes()
+    stations = list(ChargingStation.objects.filter(
+        charging_enabled=True, device__isnull=False,
+    ).select_related("device").order_by("name", "pk"))
+    station_id = request.POST.get("station") if request.method == "POST" else request.GET.get("station")
+    station = next((item for item in stations if str(item.pk) == station_id), None)
+    if request.method == "POST":
+        if station and _selected_station(station, configured, now, False)["can_pay"]:
+            port = ports().filter(device=station.device).first()
+            if port:
+                try:
+                    order = prepare_order(port.pk, now)
+                except (DatabaseError, ChargerPort.DoesNotExist):
+                    return HttpResponse("Chưa tạo được mã thanh toán.", status=503)
+                if order:
+                    return redirect(f"{reverse('myapp:payment_order')}?station={station.pk}&pay=1")
+        return redirect(f"{reverse('myapp:payment_order')}?station={station.pk}" if station
+                        else reverse("myapp:payment_order"))
+    data = {
+        "stations": [{"logical": str(item.pk), "label": item.name} for item in stations],
+        "selected": _selected_station(station, configured, now, request.GET.get("pay") == "1")
+        if station else None,
+    }
+    if request.GET.get("format") == "json":
+        return JsonResponse(data)
+    return render(request, "myapp/station_payment.html", data)
