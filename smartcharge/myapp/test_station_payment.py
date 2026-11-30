@@ -94,28 +94,27 @@ class StationPaymentTests(TransactionTestCase):
             HTTP_AUTHORIZATION="Apikey mock-webhook",
         )
 
-    def test_admin_creates_and_enables_station_for_new_device(self):
+    def test_admin_creates_station_only_for_exact_reported_device_code(self):
         self.client.force_login(get_user_model().objects.create_superuser("admin"))
+        self.assertEqual(self.client.get(reverse("admin:myapp_chargerdevice_add")).status_code, 403)
+        offline = ChargerDevice.objects.create(
+            device_id="SC_TEST_89dce56373bed1af", last_seen_at=timezone.now() - timedelta(days=1),
+        )
+        ChargerDevice.objects.create(device_id="ESP_0003")
         station_add = reverse("admin:myapp_chargingstation_add")
-        response = self.client.post(station_add, {"name": "Trụ mới"})
+        for code in ("ESP_0003", "sc_test_89dce56373bed1af", "alias-1"):
+            response = self.client.post(station_add, {"name": "Trụ mới", "device": code})
+            self.assertIn("device", response.context["adminform"].form.errors)
+        self.assertFalse(ChargingStation.objects.filter(name="Trụ mới").exists())
+
+        response = self.client.post(station_add, {"name": "Trụ mới", "device": offline.device_id})
         self.assertEqual(response.status_code, 302)
         station = ChargingStation.objects.get(name="Trụ mới")
-
-        device_add = reverse("admin:myapp_chargerdevice_add")
-        response = self.client.post(device_add, {
-            "name": "ESP mới", "device_id": "ESP_0003", "station": station.pk,
-        })
-        self.assertEqual(response.status_code, 302)
-        station.refresh_from_db()
-        self.assertEqual(station.device.device_id, "ESP_0003")
-        self.assertFalse(station.charging_enabled)
-        self.assertIsNone(ChargerPort.objects.filter(device=station.device).first())
-
+        self.assertEqual(station.device, offline)
         station_change = reverse("admin:myapp_chargingstation_change", args=[station.pk])
-        response = self.client.post(station_change, {
-            "name": station.name, "device": station.device_id, "charging_enabled": "on",
-        })
-        self.assertEqual(response.status_code, 302)
+        self.assertContains(self.client.get(station_change), f'value="{offline.device_id}" selected')
+        self.assertTrue(station.charging_enabled)
+        self.assertFalse(ChargerPort.objects.filter(device=offline).exists())
         response = self.client.get(reverse("myapp:payment_order"), {"station": station.pk})
         self.assertContains(response, station.name)
         self.assertContains(response, "Thiết bị đang offline")

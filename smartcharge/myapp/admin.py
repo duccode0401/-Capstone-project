@@ -1,8 +1,9 @@
 from django import forms
 from django.contrib import admin
-from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
 
-from .device_identity import ESP_DEVICE_ID
+from .device_identity import device_is_online
 from .models import ChargerDevice, ChargingSession, ChargingStation, StationTransfer
 
 admin.site.site_header = "Quản trị SmartCharge"
@@ -11,79 +12,68 @@ admin.site.index_title = "Quản trị hệ thống SmartCharge"
 admin.site.site_url = "/dashboard/devices/"
 
 
-class ChargerDeviceForm(forms.ModelForm):
-    station = forms.ModelChoiceField(label="Gán trụ", queryset=ChargingStation.objects.none(), required=False)
-
-    class Meta:
-        model = ChargerDevice
-        fields = ("name", "device_id", "station")
-        labels = {"name": "Tên thiết bị", "device_id": "Mã thiết bị"}
-        help_texts = {"device_id": "Ví dụ ESP_0001"}
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        stations = ChargingStation.objects.filter(device__isnull=True)
-        if self.instance.pk:
-            stations = stations | ChargingStation.objects.filter(device=self.instance)
-            self.initial["station"] = stations.filter(device=self.instance).first()
-        self.fields["station"].queryset = stations.order_by("name")
-
-    def clean_device_id(self):
-        device_id = self.cleaned_data["device_id"]
-        if not ESP_DEVICE_ID.fullmatch(device_id):
-            raise forms.ValidationError("Nhập mã theo định dạng ESP_0001.")
-        return device_id
-
-
 @admin.register(ChargerDevice)
 class ChargerDeviceAdmin(admin.ModelAdmin):
-    form = ChargerDeviceForm
-    fields = ("name", "device_id", "station")
-    list_display = ("device_id", "name", "station", "running_version", "last_seen_at")
-    search_fields = ("device_id", "name")
+    list_display = ("device_id", "station", "running_version", "last_seen_at")
+    fields = list_display
+    readonly_fields = list_display
+    list_select_related = ("station",)
+    search_fields = ("device_id", "station__name")
     ordering = ("device_id",)
 
-    def get_readonly_fields(self, request, obj=None):
-        return ("device_id",) if obj else ()
+    def has_add_permission(self, request):
+        return False
 
-    @transaction.atomic
-    def save_model(self, request, obj, form, change):
-        super().save_model(request, obj, form, change)
-        previous = ChargingStation.objects.filter(device=obj)
-        station = form.cleaned_data["station"]
-        if station:
-            previous = previous.exclude(pk=station.pk)
-        previous.update(device=None, charging_enabled=False)
-        if station:
-            ChargingStation.objects.filter(pk=station.pk, device__isnull=True).update(device=obj)
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class ConnectedDeviceChoice(forms.ModelChoiceField):
+    def label_from_instance(self, device):
+        status = "Online" if device_is_online(device, self.now) else "Offline"
+        return f"{device.device_id} ({status})"
 
 
 class ChargingStationForm(forms.ModelForm):
+    device = ConnectedDeviceChoice(
+        label="Mã thiết bị", queryset=ChargerDevice.objects.none(), to_field_name="device_id",
+        help_text="Chọn mã MQTT chính xác từ thiết bị đã gửi bản tin về web.",
+    )
+
     class Meta:
         model = ChargingStation
-        fields = ("name", "device", "charging_enabled")
+        fields = ("device", "name")
 
-    def clean(self):
-        cleaned = super().clean()
-        if cleaned.get("charging_enabled") and not cleaned.get("device"):
-            self.add_error("device", "Chọn thiết bị trước khi tích hợp sạc.")
-        return cleaned
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        available = Q(station__isnull=True)
+        if self.instance.pk:
+            available |= Q(station=self.instance)
+            if self.instance.device_id:
+                self.initial["device"] = self.instance.device.device_id
+        self.fields["device"].queryset = ChargerDevice.objects.filter(
+            available, Q(last_seen_at__isnull=False) | Q(last_heartbeat_at__isnull=False),
+        ).order_by("device_id")
+        self.fields["device"].now = timezone.now()
 
 
 @admin.register(ChargingStation)
 class ChargingStationAdmin(admin.ModelAdmin):
     form = ChargingStationForm
-    list_display = ("name", "device", "charging_enabled")
+    list_display = ("name", "mqtt_device_id")
+    list_select_related = ("device",)
     search_fields = ("name", "device__device_id")
 
-    def formfield_for_foreignkey(self, db_field, request, **kwargs):
-        if db_field.name == "device":
-            station_id = request.resolver_match.kwargs.get("object_id")
-            devices = ChargerDevice.objects.filter(station__isnull=True)
-            if station_id and station_id.isdecimal():
-                devices = devices | ChargerDevice.objects.filter(station__pk=station_id)
-            kwargs["queryset"] = devices.order_by("device_id")
-        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+    @admin.display(description="Mã thiết bị", ordering="device__device_id")
+    def mqtt_device_id(self, obj):
+        return obj.device.device_id if obj.device_id else None
+
+    def save_model(self, request, obj, form, change):
+        obj.charging_enabled = True
+        super().save_model(request, obj, form, change)
 
 
 @admin.register(ChargingSession)
