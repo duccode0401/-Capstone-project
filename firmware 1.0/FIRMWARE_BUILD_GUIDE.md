@@ -17,6 +17,20 @@ idf.py -B build-smartcharge size
 
 Không dùng `sdkconfig.ota`, không build Recovery. `HEADLESS_TEST_MODE` chỉ dành cho board trần; GPIO25 luôn OFF và không có số đo giả.
 
+## Menu nạp nhanh trên Windows
+
+Mở `smartcharge-menu.cmd` trong thư mục firmware. Chọn **1** để build. Nếu ESP
+đã có layout SmartCharge 4 MB, chọn **2** để nạp nhanh app, giữ nguyên NVS.
+Với board mới hoặc layout cũ, chọn **3** để sao lưu toàn bộ flash rồi nạp
+bootloader, bảng phân vùng và app. Mục này giữ vùng NVS.
+
+Mục **4** tạo `provisioning/device/nvs.bin` từ `provisioning/device.json`. Nếu đã có
+ảnh NVS, có thể dùng ảnh đó hoặc chọn đường dẫn đầu ra mới có tên `nvs.bin`.
+Mục **5** sao lưu NVS cũ rồi nạp riêng NVS. Chỉ dùng khi cần thay cấu hình:
+ảnh mới thay Wi-Fi, alias, khóa và dữ liệu phiên lưu trong NVS. Nếu cấp lại
+thiết bị đã chạy thanh toán, dùng alias mới để tránh xung đột bộ đếm phiên.
+Cả hai loại bản sao lưu nằm trong `provisioning/`. Mục **6** mở serial monitor.
+
 ## Provision ban đầu
 
 Wi-Fi có thể để trống để ESP32 tự vào Setup Mode. Tạo file local, không commit:
