@@ -271,6 +271,18 @@ def _timeout_worker(payment_client):
         time.sleep(5 if payment_client is not None else 30)
 
 
+def _sepay_poll_worker():
+    while True:
+        close_old_connections()
+        try:
+            station_payment.poll_transfers(timezone.now())
+        except DatabaseError:
+            logger.warning("SePay reconciliation deferred; retrying")
+        finally:
+            close_old_connections()
+        time.sleep(5)
+
+
 def on_connect_fail(client, userdata):
     logger.warning("[MQTT] TCP/TLS connection failed. Check broker hostname, Internet and CA settings.")
 
@@ -320,6 +332,8 @@ def start_mqtt_subscriber():
     payment_client = client if station_payment.uses_shared_public_broker() else start_payment_mqtt()
     threading.Thread(target=_timeout_worker, args=(payment_client,), name="subscriber-maintenance",
                      daemon=True).start()
+    if station_payment.polling_enabled():
+        threading.Thread(target=_sepay_poll_worker, name="sepay-reconciliation", daemon=True).start()
     logger.info(
         "Starting one standalone MQTT subscriber %s:%s (never run inside Django workers)",
         config["hostname"], config["port"],

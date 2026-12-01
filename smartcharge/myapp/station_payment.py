@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import certifi
 import qrcode
+import requests
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import DatabaseError, transaction
@@ -36,6 +37,7 @@ MINIMUM_FIRMWARE = "2.1"
 BINDING_SECONDS = 20
 ORDER_LIFETIME = timedelta(minutes=10)
 DEMO_LIFETIME = timedelta(minutes=2)
+SEPAY_LIST_URL = "https://my.sepay.vn/userapi/transactions/list"
 DEMO_CODE = re.compile(r"SCD[A-F0-9]{8}")
 MEMO = re.compile(r"(?<![A-Z0-9_])ESP[0-9]{3}_10000_[0-9]{8}_[A-F0-9]{8}(?![A-Z0-9_])")
 CURRENT_MEMO = re.compile(r"(?<![A-Z0-9_])(?:ESP32_[0-9]{3}|ESP[0-9]{4})_10000_[A-F0-9]{8}(?![A-Z0-9_])")
@@ -100,7 +102,7 @@ def live():
     return (
         settings.STATION_PAYMENT_MODE == "live"
         and station_mqtt_enabled()
-        and bool(settings.SEPAY_WEBHOOK_API_KEY)
+        and bool(settings.SEPAY_WEBHOOK_API_KEY or settings.SEPAY_API_TOKEN)
         and bool(re.fullmatch(r"[0-9]{6}", settings.STATION_PAYMENT_BANK_BIN))
         and bool(re.fullmatch(r"[0-9]{1,19}", settings.SEPAY_ACCOUNT_NUMBER))
     )
@@ -480,14 +482,7 @@ def receive(client, topic, data):
         client.publish(f"{wire.PREFIX}/{routing}/ack", json.dumps(ack), qos=1, retain=False)
 
 
-@transaction.atomic
-def reconcile(event, now):
-    tx_id, amount = event.get("id"), event.get("transferAmount")
-    if (type(tx_id) is not int or not 0 < tx_id < 2**63
-            or type(amount) is not int or not 0 < amount < 2**63
-            or event.get("transferType") != "in"
-            or event.get("accountNumber") != settings.SEPAY_ACCOUNT_NUMBER):
-        return JsonResponse({"success": False}, status=400)
+def _transfer_references(event):
     full_matches = set()
     shortened_matches = set()
     for field in ("content", "code"):
@@ -498,6 +493,77 @@ def reconcile(event, now):
             full_matches.update(CURRENT_MEMO.findall(value))
             shortened_matches.update(f"{station}_{AMOUNT}_{date}_{code}"
                            for station, date, code in SHORT_MEMO.findall(value))
+    return full_matches, shortened_matches
+
+
+def polling_enabled():
+    return live() and bool(settings.SEPAY_API_TOKEN) and not settings.SEPAY_WEBHOOK_API_KEY
+
+
+def _poll_event(row):
+    if not isinstance(row, dict) or not isinstance(row.get("account_number"), str):
+        return None
+    tx_id, amount, debit = (str(row.get(name, "")) for name in ("id", "amount_in", "amount_out"))
+    if (not re.fullmatch(r"[0-9]{1,19}", tx_id)
+            or not re.fullmatch(r"[0-9]{1,19}(?:\.0{1,2})?", amount)
+            or not re.fullmatch(r"0+(?:\.0{1,2})?", debit)):
+        return None
+    return {
+        "id": int(tx_id), "transferAmount": int(amount.split(".", 1)[0]),
+        "accountNumber": row["account_number"], "transferType": "in",
+        "transactionDate": row.get("transaction_date"),
+        "content": row.get("transaction_content"), "code": row.get("code"),
+    }
+
+
+def poll_transfers(now):
+    if not polling_enabled():
+        return
+    recent_orders = PaymentOrder.objects.filter(
+        expires_at__gte=now - ORDER_LIFETIME, session_code__isnull=False,
+    ).exclude(code__startswith="SCD")
+    earliest = recent_orders.order_by("expires_at").values_list("expires_at", flat=True).first()
+    if earliest is None:
+        return
+    lookback = (earliest - ORDER_LIFETIME).astimezone(VIETNAM)
+    try:
+        response = requests.get(
+            SEPAY_LIST_URL,
+            headers={"Authorization": f"Bearer {settings.SEPAY_API_TOKEN}"},
+            params={"account_number": settings.SEPAY_ACCOUNT_NUMBER,
+                    "transaction_date_min": lookback.strftime("%Y-%m-%d %H:%M:%S"), "limit": 5000},
+            timeout=(3, 5),
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError):
+        logger.warning("SePay transaction polling unavailable; retrying")
+        return
+    if (not isinstance(payload, dict) or payload.get("status") != 200
+            or not isinstance(payload.get("transactions"), list)):
+        logger.warning("Unexpected SePay transaction list response")
+        return
+
+    # Reconciliation already deduplicates API/webhook events by the SePay ID.
+    for row in payload["transactions"]:
+        event = _poll_event(row)
+        if event is None or event["accountNumber"] != settings.SEPAY_ACCOUNT_NUMBER:
+            continue
+        full, shortened = _transfer_references(event)
+        references = full | shortened
+        if references and recent_orders.filter(code__in=references).exists():
+            reconcile(event, timezone.now())
+
+
+@transaction.atomic
+def reconcile(event, now):
+    tx_id, amount = event.get("id"), event.get("transferAmount")
+    if (type(tx_id) is not int or not 0 < tx_id < 2**63
+            or type(amount) is not int or not 0 < amount < 2**63
+            or event.get("transferType") != "in"
+            or event.get("accountNumber") != settings.SEPAY_ACCOUNT_NUMBER):
+        return JsonResponse({"success": False}, status=400)
+    full_matches, shortened_matches = _transfer_references(event)
     matches = full_matches | shortened_matches
     code = next(iter(matches)) if len(matches) == 1 else ""
     order = PaymentOrder.objects.filter(code=code, session_code__isnull=False).first() if code else None

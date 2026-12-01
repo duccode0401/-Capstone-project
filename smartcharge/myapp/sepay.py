@@ -80,7 +80,7 @@ def payment_order_status(request, code):
 @csrf_exempt
 @require_POST
 def webhook(request):
-    if not (_checkout_enabled() or station_payment.live()):
+    if not settings.SEPAY_WEBHOOK_API_KEY or not (_checkout_enabled() or station_payment.live()):
         return HttpResponseNotFound()
     expected = "Apikey " + settings.SEPAY_WEBHOOK_API_KEY
     supplied = request.headers.get("Authorization", "")

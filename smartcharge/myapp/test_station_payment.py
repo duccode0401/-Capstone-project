@@ -20,7 +20,7 @@ from mqtt_subscriber import _connection_subscriptions, mark_session_done, on_mes
 
 from . import payment_wire as wire
 from .models import ChargerDevice, ChargerPort, ChargingStation, PaymentOrder, StationTransfer
-from .station_payment import VIETNAM, prepare_order, publish_station_bindings, pump, uses_shared_public_broker
+from .station_payment import VIETNAM, poll_transfers, prepare_order, publish_station_bindings, pump, uses_shared_public_broker
 
 KEY = "01" * 32
 KEYS = {"ESP_0001": KEY, "ESP32_002": "02" * 32}
@@ -458,6 +458,39 @@ class StationPaymentTests(TransactionTestCase):
         self.assertEqual(response.json()["selected"]["status"], "Thiết bị đang offline")
         self.assertIsNone(response.json()["selected"]["qr"])
         self.assertEqual([item["label"] for item in response.json()["stations"]], ["Trụ 01", "Trụ 02"])
+
+    @override_settings(SEPAY_WEBHOOK_API_KEY="", SEPAY_API_TOKEN="fixture-api-token")
+    def test_legacy_sepay_polling_requires_exact_account_and_order(self):
+        self.state("alias-1", 1)
+        self.click_pay()
+        order = self.order()
+        self.state("alias-1", 2, "QR_DISPLAYED", order.session_code)
+        row = {
+            "id": "445",
+            "account_number": "999999999999",
+            "transaction_date": timezone.now().astimezone(VIETNAM).strftime("%Y-%m-%d %H:%M:%S"),
+            "amount_in": "10000.00",
+            "amount_out": "0.00",
+            "transaction_content": order.code,
+        }
+        response = Mock()
+        response.json.return_value = {"status": 200, "transactions": [
+            dict(row, id="442", transaction_content="unrelated"),
+            dict(row, id="443", account_number="wrong"),
+            dict(row, id="444", amount_out="10000.00"),
+        ]}
+        with patch("myapp.station_payment.requests.get", return_value=response) as request:
+            poll_transfers(timezone.now())
+            self.assertEqual(StationTransfer.objects.count(), 0)
+            response.json.return_value["transactions"].append(row)
+            poll_transfers(timezone.now())
+            poll_transfers(timezone.now())
+            self.assertEqual(request.call_args.kwargs["params"]["account_number"], row["account_number"])
+        transfer = StationTransfer.objects.get()
+        self.assertEqual((transfer.transaction_id, transfer.result), (445, "ACCEPTED"))
+        self.assertEqual(self.order().session.status, "assigned")
+        self.assertEqual(self.client.post(reverse("myapp:sepay_webhook"), {},
+                                         HTTP_AUTHORIZATION="Apikey ").status_code, 404)
 
     @override_settings(STATION_PAYMENT_MODE="demo", SEPAY_WEBHOOK_API_KEY="")
     def test_demo_sends_a_scannable_non_payable_qr(self):
