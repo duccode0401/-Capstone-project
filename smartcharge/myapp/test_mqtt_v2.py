@@ -256,7 +256,10 @@ class MqttV2Tests(TransactionTestCase):
         self.assertEqual(second.status, "charging")
         self.ack()
 
-    @override_settings(MQTT_PUBLIC_TEST_MODE=True, MQTT_PUBLIC_TEST_DEVICE="SC_TEST_0123456789abcdef")
+    @override_settings(
+        MQTT_PUBLIC_TEST_MODE=True, MQTT_PUBLIC_TEST_DEVICE="SC_TEST_0123456789abcdef",
+        STATION_PAYMENT_MODE="off",
+    )
     def test_public_alias_ack_and_reconnect(self):
         alias = "SC_TEST_0123456789abcdef"
         topic = public_test_heartbeat_topic()

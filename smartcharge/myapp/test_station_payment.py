@@ -16,11 +16,11 @@ from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from mqtt_subscriber import mark_session_done, on_payment_message
+from mqtt_subscriber import _connection_subscriptions, mark_session_done, on_message, on_payment_message
 
 from . import payment_wire as wire
 from .models import ChargerDevice, ChargerPort, ChargingStation, PaymentOrder, StationTransfer
-from .station_payment import VIETNAM, prepare_order, publish_station_bindings, pump
+from .station_payment import VIETNAM, prepare_order, publish_station_bindings, pump, uses_shared_public_broker
 
 KEY = "01" * 32
 KEYS = {"ESP_0001": KEY, "ESP32_002": "02" * 32}
@@ -52,7 +52,8 @@ class StationPaymentTests(TransactionTestCase):
             )
 
     def receive(self, alias, kind, payload):
-        on_payment_message(self.mqtt, None, SimpleNamespace(
+        receive = on_message if uses_shared_public_broker() else on_payment_message
+        receive(self.mqtt, None, SimpleNamespace(
             topic=f"{wire.PREFIX}/{alias}/{kind}", retain=False, payload=json.dumps(payload).encode(),
         ))
 
@@ -379,6 +380,9 @@ class StationPaymentTests(TransactionTestCase):
         config = mqtt_connection()
         self.assertEqual((config["hostname"], config["port"], config["username"]), ("broker.emqx.io", 8883, ""))
         self.assertIn((f"{wire.PREFIX}/{routing}/state", 1), subscriptions())
+        connected_topics = dict(_connection_subscriptions())
+        self.assertIn(f"iot/charge_station/test/{routing}/heartbeat", connected_topics)
+        self.assertIn(f"{wire.PREFIX}/{routing}/ack", connected_topics)
 
         pump(self.mqtt, auto_issue=True, send_bindings=True)
         binding = json.loads(self.mqtt.publish.call_args.args[1])
@@ -455,10 +459,16 @@ class StationPaymentTests(TransactionTestCase):
         self.assertIsNone(response.json()["selected"]["qr"])
         self.assertEqual([item["label"] for item in response.json()["stations"]], ["Trụ 01", "Trụ 02"])
 
-    @override_settings(STATION_PAYMENT_MODE="demo", MQTT_PUBLIC_TEST_MODE=True)
-    def test_demo_has_no_bank_or_mqtt_control(self):
-        pump(self.mqtt)
-        self.assertFalse(self.mqtt.publish.called)
+    @override_settings(STATION_PAYMENT_MODE="demo", SEPAY_WEBHOOK_API_KEY="")
+    def test_demo_sends_station_binding_without_payment_commands(self):
+        pump(self.mqtt, auto_issue=True, send_bindings=True)
+        published = dict((call.args[0], json.loads(call.args[1])) for call in self.mqtt.publish.call_args_list)
+        self.assertEqual(set(published), {f"{wire.PREFIX}/{alias}/station" for alias in ROUTES.values()})
+        binding = published[f"{wire.PREFIX}/alias-1/station"]
+        self.assertEqual(binding["assigned"], 1)
+        self.confirm_binding(binding)
+        port = ChargerPort.objects.get(device__device_id="alias-1")
+        self.assertEqual(port.payment_state["binding_confirmed_until"], binding["expires_at"])
         self.assertEqual(PaymentOrder.objects.count(), 0)
         response = self.checkout("ESP_0001")
         self.assertEqual(response.status_code, 200)

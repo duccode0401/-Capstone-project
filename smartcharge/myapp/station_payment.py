@@ -42,12 +42,12 @@ VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 logger = logging.getLogger(__name__)
 
 
-def _shared_public_broker():
+def uses_shared_public_broker():
     return settings.MQTT_PUBLIC_TEST_MODE and not settings.STATION_PAYMENT_MQTT_BROKER
 
 
 def routes():
-    if _shared_public_broker():
+    if uses_shared_public_broker():
         try:
             return {route: logical for route, logical in public_device_routes().items()
                     if STATION_ID.fullmatch(logical)}
@@ -76,25 +76,29 @@ def _broker_settings():
             settings.STATION_PAYMENT_MQTT_USERNAME, settings.STATION_PAYMENT_MQTT_PASSWORD,
             settings.STATION_PAYMENT_MQTT_CA_FILE,
         )
-    if _shared_public_broker():
+    if uses_shared_public_broker():
         return settings.MQTT_BROKER, settings.MQTT_PORT, "", "", settings.MQTT_CA_FILE
     return (settings.MQTT_BROKER, settings.MQTT_PORT, settings.MQTT_USERNAME,
             settings.MQTT_PASSWORD, settings.MQTT_CA_FILE)
 
 
-def live():
+def station_mqtt_enabled():
     host, port, username, password, _ = _broker_settings()
     host = host.strip().lower().rstrip(".")
-    if _shared_public_broker():
+    if uses_shared_public_broker():
         transport_ok = host == PUBLIC_TEST_BROKER and port == PUBLIC_TEST_PORT
     else:
         transport_ok = (bool(re.fullmatch(r"[a-z0-9.-]+", host)) and 1 <= port <= 65535
                         and bool(username.strip() and password)
                         and not any(host == public or host.endswith("." + public) for public in PUBLIC_BROKER_HOSTS))
+    return (settings.STATION_PAYMENT_MODE in {"demo", "live"} and transport_ok and bool(routes()))
+
+
+def live():
     return (
         settings.STATION_PAYMENT_MODE == "live"
-        and transport_ok and bool(settings.SEPAY_WEBHOOK_API_KEY)
-        and bool(routes())
+        and station_mqtt_enabled()
+        and bool(settings.SEPAY_WEBHOOK_API_KEY)
         and bool(re.fullmatch(r"[0-9]{6}", settings.STATION_PAYMENT_BANK_BIN))
         and bool(re.fullmatch(r"[0-9]{1,19}", settings.SEPAY_ACCOUNT_NUMBER))
     )
@@ -122,11 +126,12 @@ def device_key(logical):
 
 
 def subscriptions():
-    if not live():
+    if not station_mqtt_enabled():
         return []
+    kinds = ("state", "sync", "ack") if live() else ("ack",)
     return [(f"{wire.PREFIX}/{route}/{kind}", 1)
             for route, logical in routes().items() if device_key(logical)
-            for kind in ("state", "sync", "ack")]
+            for kind in kinds]
 
 
 def ports():
@@ -178,14 +183,14 @@ def _supported_version(reported):
 
 def _available(device, now):
     return device_is_online(device, now) and (
-        _shared_public_broker() or _supported_version(_reported_firmware(device))
+        uses_shared_public_broker() or _supported_version(_reported_firmware(device))
     )
 
 
 def _binding_confirmed(port, now):
     state = port.payment_state
     return (state.get("binding_confirmed_until", 0) > int(now.timestamp())
-            and (not _shared_public_broker() or _supported_version(state.get("binding_firmware")))
+            and (not uses_shared_public_broker() or _supported_version(state.get("binding_firmware")))
             and ChargingStation.objects.filter(
                 pk=state.get("binding_station_id"), device_id=port.device_id, charging_enabled=True,
             ).exists())
@@ -311,11 +316,13 @@ def publish_station_bindings(client, now):
 
 
 def pump(client, *, auto_issue=False, send_bindings=False):
-    if not live() or not client.is_connected():
+    if not station_mqtt_enabled() or not client.is_connected():
         return
     try:
         if send_bindings:
             publish_station_bindings(client, timezone.now())
+        if not live():
+            return
         port_ids = list(ports().values_list("pk", flat=True))
     except DatabaseError:
         logger.warning("Could not list stations for payment dispatch")
@@ -432,7 +439,9 @@ def receive(client, topic, data):
     now = timezone.now()
     if kind in {"state", "sync"} and data.get("status") == "READY" and "session_id" not in data:
         data = {**data, "session_id": ""}
-    if not live() or key is None or not wire.verified(key, kind, data, routing, logical, int(now.timestamp())):
+    binding_ack = kind == "ack" and data.get("acked_type") == "station"
+    if (not station_mqtt_enabled() or (not binding_ack and not live()) or key is None
+            or not wire.verified(key, kind, data, routing, logical, int(now.timestamp()))):
         return
     try:
         ack = _apply(routing, kind, data, now)
@@ -527,7 +536,7 @@ def _selected_station(station, configured, now, requested_session=None):
     if not device_is_online(device, now):
         result["status"] = "Thiết bị đang offline"
         return result
-    if not _shared_public_broker() and not _supported_version(_reported_firmware(device)):
+    if not uses_shared_public_broker() and not _supported_version(_reported_firmware(device)):
         result["status"] = f"Thiết bị cần firmware {MINIMUM_FIRMWARE} trở lên"
         return result
     logical = configured.get(device.device_id)
@@ -537,7 +546,7 @@ def _selected_station(station, configured, now, requested_session=None):
     if port is None:
         return result
     order = _active(port)
-    if (_shared_public_broker() and port.payment_state.get("binding_firmware")
+    if (uses_shared_public_broker() and port.payment_state.get("binding_firmware")
             and not _supported_version(port.payment_state["binding_firmware"])):
         result["status"] = f"Thiết bị cần firmware {MINIMUM_FIRMWARE} trở lên"
         return result

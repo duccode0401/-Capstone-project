@@ -131,11 +131,18 @@ def _subscriptions():
     return SUBSCRIPTIONS
 
 
+def _connection_subscriptions():
+    topics = _subscriptions()
+    if station_payment.uses_shared_public_broker():
+        return [*topics, *station_payment.subscriptions()]
+    return topics
+
+
 def on_connect(client, userdata, connect_flags, reason_code, properties):
     if reason_code != 0:
         logger.error("MQTT connection failed: reason=%s", reason_code)
         return
-    subscriptions = _subscriptions()
+    subscriptions = _connection_subscriptions()
     result, message_id = client.subscribe(subscriptions)
     logger.info(
         "[MQTT] CONNECTED subscription_request=%s result=%s mid=%s",
@@ -144,8 +151,9 @@ def on_connect(client, userdata, connect_flags, reason_code, properties):
 
 
 def on_subscribe(client, userdata, mid, reason_codes, properties):
-    denied = [topic for (topic, _), reason in zip(_subscriptions(), reason_codes) if reason.is_failure]
-    logger.info("[MQTT] SUBSCRIBED %s", [topic for topic, _ in _subscriptions() if topic not in denied])
+    subscriptions = _connection_subscriptions()
+    denied = [topic for (topic, _), reason in zip(subscriptions, reason_codes) if reason.is_failure]
+    logger.info("[MQTT] SUBSCRIBED %s", [topic for topic, _ in subscriptions if topic not in denied])
     if denied:
         logger.error("Broker denied subscriptions: %s", ", ".join(denied))
 
@@ -188,6 +196,9 @@ def _dispatch(topic, data):
 
 
 def on_message(client, userdata, msg):
+    if station_payment.uses_shared_public_broker() and msg.topic.startswith(station_payment.wire.PREFIX + "/"):
+        on_payment_message(client, userdata, msg)
+        return
     if msg.topic not in dict(_subscriptions()) or getattr(msg, "retain", False) is True:
         return
     close_old_connections()
@@ -306,7 +317,7 @@ def start_mqtt_subscriber():
     client.tls_set_context(config["tls"])
     client.reconnect_delay_set(min_delay=1, max_delay=30)
     client.connect_async(config["hostname"], config["port"], keepalive=60)
-    payment_client = start_payment_mqtt()
+    payment_client = client if station_payment.uses_shared_public_broker() else start_payment_mqtt()
     threading.Thread(target=_timeout_worker, args=(payment_client,), name="subscriber-maintenance",
                      daemon=True).start()
     logger.info(
@@ -316,7 +327,7 @@ def start_mqtt_subscriber():
     try:
         client.loop_forever(retry_first_connection=True)
     finally:
-        if payment_client is not None:
+        if payment_client is not None and payment_client is not client:
             payment_client.disconnect()
             payment_client.loop_stop()
 
