@@ -472,7 +472,7 @@ class StationPaymentTests(TransactionTestCase):
         self.assertEqual(PaymentOrder.objects.count(), 0)
         response = self.checkout("ESP_0001")
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Trụ chưa sẵn sàng")
+        self.assertContains(response, "VietQR chưa bật. Web đang ở chế độ demo.")
         self.assertNotContains(response, "Thử nghiệm")
         webhook_url = reverse("myapp:sepay_webhook")
         self.assertEqual(self.client.post(webhook_url).status_code, 404)

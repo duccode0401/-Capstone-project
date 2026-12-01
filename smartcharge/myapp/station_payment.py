@@ -539,8 +539,15 @@ def _selected_station(station, configured, now, requested_session=None):
     if not uses_shared_public_broker() and not _supported_version(_reported_firmware(device)):
         result["status"] = f"Thiết bị cần firmware {MINIMUM_FIRMWARE} trở lên"
         return result
+    if settings.STATION_PAYMENT_MODE == "demo":
+        result["status"] = "VietQR chưa bật. Web đang ở chế độ demo."
+        return result
+    if not live():
+        result["status"] = "Web chưa cấu hình xong thanh toán VietQR."
+        return result
     logical = configured.get(device.device_id)
-    if not live() or not device_key(logical):
+    if not device_key(logical):
+        result["status"] = "Trụ chưa cấu hình kết nối thanh toán."
         return result
     port = ports().filter(device=device).first()
     if port is None:
