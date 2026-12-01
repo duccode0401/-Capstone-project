@@ -13,17 +13,17 @@ iot/charge_station/test/<SC_TEST_alias>/heartbeat
 iot/charge_station/test/<SC_TEST_alias>/ack
 ```
 
-Firmware 2.10 dùng alias đã nhập trong ESP-IDF menuconfig. Nếu nâng cấp thiết bị đang giám sát, dùng lại alias `SC_TEST_…` đã cấp cho thiết bị, rồi cấu hình Web:
+Firmware 2.1 trong `firmware 1.0/` đọc alias và mã thiết bị từ cấu hình NVS tạo bằng `provisioning/device.json`. Khi nâng cấp, dùng lại alias và mã logic đã cấp cho thiết bị ở Web:
 
 ```dotenv
 MQTT_PUBLIC_TEST_MODE=true
 MQTT_PUBLIC_TEST_DEVICE=SC_TEST_0123456789abcdef
-MQTT_PUBLIC_TEST_LOGICAL_DEVICE=ESP_0001
+MQTT_PUBLIC_TEST_LOGICAL_DEVICE=ESP32_001
 MQTT_BROKER=broker.emqx.io
 MQTT_PORT=8883
 ```
 
-Payload v2 dùng `device` bằng alias để định tuyến và `logical_device=ESP_0001` cho danh tính nghiệp vụ. ACK trả về đúng topic alias, giữ nguyên `message_id` và `message_type`. TLS luôn dùng CA store hệ điều hành và xác minh hostname `broker.emqx.io`.
+Payload v2 dùng `device` bằng alias để định tuyến và `logical_device=ESP32_001` cho danh tính nghiệp vụ. ACK trả về đúng topic alias, giữ nguyên `message_id` và `message_type`. TLS luôn dùng CA store hệ điều hành và xác minh hostname `broker.emqx.io`.
 
 Public monitoring accepts idle telemetry, allow-listed device logs and heartbeats. When station payments run in live mode, the broker also carries signed station assignments, VietQR, START and charging state. Public broker clients can observe payloads and interrupt delivery. Configure a distinct HMAC key per device.
 

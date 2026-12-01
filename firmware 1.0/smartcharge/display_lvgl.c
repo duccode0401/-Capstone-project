@@ -275,3 +275,32 @@ void display_show_wifi_setup(const char *ssid,const char *setup_password)
     charge_test_screen_set_setup(ssid,setup_password);
     _lock_release(&lvgl_api_lock);
 }
+
+void display_set_station(const char *code)
+{
+    _lock_acquire(&lvgl_api_lock);
+    charge_test_screen_set_station(code);
+    _lock_release(&lvgl_api_lock);
+}
+
+bool display_show_vietqr(const char *payload)
+{
+    _lock_acquire(&lvgl_api_lock);
+    bool shown = charge_test_screen_set_qr(payload);
+    _lock_release(&lvgl_api_lock);
+    return shown;
+}
+
+void display_set_server_connected(bool connected)
+{
+    _lock_acquire(&lvgl_api_lock);
+    charge_test_screen_set_server_connected(connected);
+    _lock_release(&lvgl_api_lock);
+}
+
+void display_end_wifi_setup(void)
+{
+    _lock_acquire(&lvgl_api_lock);
+    charge_test_screen_end_setup();
+    _lock_release(&lvgl_api_lock);
+}

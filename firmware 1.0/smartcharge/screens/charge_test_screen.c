@@ -1,12 +1,25 @@
 #include "charge_test_screen.h"
 
 #include <stdio.h>
+#include <string.h>
 
 static lv_obj_t *wifi_label;
 static lv_obj_t *charge_label;
 static lv_obj_t *voltage_value;
 static lv_obj_t *current_value;
 static lv_obj_t *power_value;
+static lv_obj_t *station_label;
+static lv_obj_t *qr_page;
+static lv_obj_t *qr_label;
+static lv_obj_t *qr_status;
+static lv_obj_t *qr_frame;
+static lv_obj_t *qr;
+static lv_obj_t *energy_label;
+static lv_obj_t *setup_page;
+static lv_obj_t *setup_text;
+static char station_code[16];
+static bool wifi_connected;
+static bool server_connected;
 
 static lv_obj_t *make_label(lv_obj_t *parent, const char *text, const lv_font_t *font,
                             lv_color_t color, lv_align_t align, int x, int y)
@@ -85,8 +98,79 @@ void charge_test_screen_create(void)
     make_metric_card(root, 112, "CURRENT", "--.--", "A", lv_color_hex(0x72F0B8), &current_value);
     make_metric_card(root, 210, "POWER", "---.-", "W", lv_color_hex(0xFFD166), &power_value);
 
-    make_label(root, "LIVE MONITOR  |  ESP32", &lv_font_montserrat_12,
-               lv_color_hex(0xA7B8CC), LV_ALIGN_BOTTOM_MID, 0, -7);
+    station_label = make_label(root, "LIVE MONITOR", &lv_font_montserrat_12,
+                               lv_color_hex(0xA7B8CC), LV_ALIGN_BOTTOM_LEFT, 14, -8);
+    energy_label = make_label(root, "", &lv_font_montserrat_12,
+                              lv_color_hex(0xA7B8CC), LV_ALIGN_BOTTOM_RIGHT, -14, -8);
+
+    qr_page = lv_obj_create(root);
+    lv_obj_remove_style_all(qr_page);
+    lv_obj_set_size(qr_page, 320, 206);
+    lv_obj_set_pos(qr_page, 0, 34);
+    lv_obj_set_style_bg_color(qr_page, lv_color_hex(0x070D17), 0);
+    lv_obj_set_style_bg_opa(qr_page, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(qr_page, LV_OBJ_FLAG_SCROLLABLE);
+    qr_label = make_label(qr_page, "PAYMENT", &lv_font_montserrat_16,
+                          lv_color_hex(0xFFFFFF), LV_ALIGN_TOP_MID, 0, 0);
+    qr_status = make_label(qr_page, "Waiting for Wi-Fi setup", &lv_font_montserrat_12,
+                           lv_color_hex(0xFFD166), LV_ALIGN_BOTTOM_MID, 0, -4);
+    qr_frame = lv_obj_create(qr_page);
+    lv_obj_remove_style_all(qr_frame);
+    lv_obj_set_size(qr_frame, 168, 168);
+    lv_obj_set_style_bg_color(qr_frame, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(qr_frame, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(qr_frame, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(qr_frame, LV_ALIGN_CENTER, 0, 1);
+    qr = lv_qrcode_create(qr_frame);
+    lv_qrcode_set_size(qr, 136);
+    lv_qrcode_set_dark_color(qr, lv_color_black());
+    lv_qrcode_set_light_color(qr, lv_color_white());
+    lv_obj_align(qr, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_flag(qr_frame, LV_OBJ_FLAG_HIDDEN);
+
+    setup_page = lv_obj_create(root);
+    lv_obj_remove_style_all(setup_page);
+    lv_obj_set_size(setup_page, 320, 206);
+    lv_obj_set_pos(setup_page, 0, 34);
+    lv_obj_set_style_bg_color(setup_page, lv_color_hex(0x070D17), 0);
+    lv_obj_set_style_bg_opa(setup_page, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(setup_page, LV_OBJ_FLAG_SCROLLABLE);
+    make_label(setup_page, "WI-FI SETUP", &lv_font_montserrat_20,
+               lv_color_white(), LV_ALIGN_TOP_MID, 0, 16);
+    setup_text = make_label(setup_page, "", &lv_font_montserrat_16,
+                            lv_color_hex(0xFFD166), LV_ALIGN_TOP_LEFT, 14, 60);
+    make_label(setup_page, "http://192.168.4.1", &lv_font_montserrat_16,
+               lv_color_white(), LV_ALIGN_BOTTOM_MID, 0, -25);
+    lv_obj_add_flag(setup_page, LV_OBJ_FLAG_HIDDEN);
+}
+
+void charge_test_screen_set_station(const char *code)
+{
+    if (code != station_code) {
+        snprintf(station_code, sizeof(station_code), "%s", code);
+    }
+    lv_label_set_text_fmt(station_label, "LIVE  %s", station_code);
+    lv_label_set_text_fmt(qr_label, "%s%s10,000 VND", station_code, *station_code ? "  |  " : "");
+    if (lv_obj_has_flag(qr_frame, LV_OBJ_FLAG_HIDDEN)) {
+        const char *waiting = "Waiting for Wi-Fi setup";
+        if (server_connected) {
+            waiting = "Chua tao tru sac tren web";
+        } else if (wifi_connected) {
+            waiting = "Connecting to server";
+        }
+        lv_label_set_text(qr_status, *station_code ? "Preparing VietQR" : waiting);
+    }
+}
+
+bool charge_test_screen_set_qr(const char *payload)
+{
+    if (lv_qrcode_update(qr, payload, strlen(payload)) != LV_RESULT_OK) {
+        return false;
+    }
+    lv_obj_clear_flag(qr_page, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(qr_frame, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(qr_status, "Scan VietQR to pay");
+    return true;
 }
 
 void charge_test_screen_set_power(float current, float voltage, float power)
@@ -108,43 +192,62 @@ void charge_test_screen_set_power(float current, float voltage, float power)
 
 void charge_test_screen_set_energy(float energy_Wh, float target_Wh)
 {
-    (void)energy_Wh;
-    (void)target_Wh;
+    char text[36];
+    snprintf(text, sizeof(text), "%.2f / %.2f Wh", (double)energy_Wh, (double)target_Wh);
+    lv_label_set_text(energy_label, text);
 }
 
 void charge_test_screen_set_mode(charge_screen_mode_t mode)
 {
     if (mode == CHARGE_SCREEN_CHARGING) charge_test_screen_set_charging(0, 0.0f);
     else if (mode == CHARGE_SCREEN_DONE) charge_test_screen_set_done();
-    else charge_test_screen_set_charging(-1, 0.0f);
+    else {
+        lv_obj_add_flag(qr_frame, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(qr_page, LV_OBJ_FLAG_HIDDEN);
+        charge_test_screen_set_station(station_code);
+    }
 }
 
 void charge_test_screen_set_charging(int money, float target_Wh)
 {
     (void)money;
-    (void)target_Wh;
+    lv_obj_add_flag(qr_frame, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(qr_page, LV_OBJ_FLAG_HIDDEN);
+    charge_test_screen_set_energy(0, target_Wh);
     lv_label_set_text(charge_label, "CHARGING");
     lv_obj_set_style_text_color(charge_label, lv_color_hex(0x63D7A4), 0);
 }
 
 void charge_test_screen_set_done(void)
 {
-    lv_label_set_text(charge_label, "NO CHARGE");
+    lv_obj_add_flag(qr_page, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(charge_label, "SESSION ENDED");
     lv_obj_set_style_text_color(charge_label, lv_color_hex(0xF1F5FA), 0);
 }
 
 void charge_test_screen_set_wifi(bool connected)
 {
+    wifi_connected = connected;
+    charge_test_screen_set_station(station_code);
     lv_label_set_text(wifi_label, connected ? "WIFI ON" : "WIFI OFF");
     lv_obj_set_style_text_color(wifi_label,
         connected ? lv_color_hex(0x72F0B8) : lv_color_hex(0xFFD166), 0);
 }
 
-void charge_test_screen_set_setup(const char *ssid,const char *setup_password)
+void charge_test_screen_set_server_connected(bool connected)
 {
-    char text[96];
-    snprintf(text,sizeof(text),"SETUP: %s\nPASS: %s",ssid,setup_password);
-    lv_label_set_text(charge_label,text);
-    lv_obj_set_style_text_font(charge_label,&lv_font_montserrat_12,0);
-    lv_obj_set_style_text_color(charge_label,lv_color_hex(0xFFD166),0);
+    server_connected = connected;
+    charge_test_screen_set_station(station_code);
+}
+
+void charge_test_screen_set_setup(const char *ssid, const char *setup_password)
+{
+    lv_label_set_text_fmt(setup_text, "SETUP: %s\nPASS: %s", ssid, setup_password);
+    lv_obj_clear_flag(setup_page, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(setup_page);
+}
+
+void charge_test_screen_end_setup(void)
+{
+    lv_obj_add_flag(setup_page, LV_OBJ_FLAG_HIDDEN);
 }

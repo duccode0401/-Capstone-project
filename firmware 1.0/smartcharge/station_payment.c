@@ -1,4 +1,7 @@
 #include "station_payment.h"
+#include "sc_core.h"
+#include "sc_provisioning.h"
+#include "esp_app_desc.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -10,12 +13,9 @@
 #include "cJSON.h"
 #include "display_lvgl.h"
 #include "driver/gpio.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
-#include "esp_system.h"
 #include "esp_timer.h"
-#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "mbedtls/md.h"
@@ -24,22 +24,16 @@
 #include "sdkconfig.h"
 
 #define RELAY GPIO_NUM_25
-#define DEVICE CONFIG_SC_DEVICE_ID
-#ifdef CONFIG_SC_MQTT_PUBLIC
-#define ROUTE CONFIG_SC_MQTT_PUBLIC_ALIAS
-#define HEARTBEAT "iot/charge_station/test/" ROUTE "/heartbeat"
-#else
-#define ROUTE DEVICE
-#define HEARTBEAT "iot/charge_station/v1/heartbeat"
-#endif
-#define PAYMENT "iot/charge_station/v1/payment/" ROUTE "/"
-#define FW_VERSION "2.10"
+#define DEVICE sc_logical_device()
+#define ROUTE sc_routing_device()
+#define PAYMENT_PREFIX SC_BASE "payment/"
+#define FW_VERSION (esp_app_get_description()->version)
 #define AMOUNT 10000
 #define INBOX_CAPACITY 8
 #define COUNTER_MAX 9007199254740991LL
 #define COUNTER_BLOCK 1024
-#define TARGET_WH (CONFIG_SC_TARGET_MWH / 1000.0)
-#define MAX_CHARGE_US (30LL * 60 * 1000000)
+#define TARGET_WH 0.9
+#define MAX_CHARGE_US (15LL * 60 * 1000000)
 
 typedef enum { IDLE, QR, CHARGING, DONE, ABORTED } phase_t;
 
@@ -66,6 +60,10 @@ static atomic_bool online;
 static nvs_handle_t nvs;
 static bool storage_ok;
 static bool relay_on;
+static uint32_t charging_epoch;
+static double lifetime_wh;
+static float previous_power;
+static bool have_previous_power;
 static unsigned char key[32];
 static journal_t journal;
 static int64_t seq;
@@ -90,22 +88,10 @@ static bool persist(void)
     return storage_ok;
 }
 
-static bool valid_route(void)
-{
-#ifdef CONFIG_SC_MQTT_PUBLIC
-    const char *route = ROUTE;
-    return strlen(route) == 24 && !strncmp(route, "SC_TEST_", 8) &&
-        strspn(route + 8, "0123456789abcdef") == 16;
-#else
-    return true;
-#endif
-}
-
 static bool decode_key(void)
 {
-    const char *hex = CONFIG_SC_PAYMENT_KEY;
-    if (!valid_route() || strlen(DEVICE) != 8 || strncmp(DEVICE, "ESP_", 4) ||
-        strspn(DEVICE + 4, "0123456789") != 4 || strlen(hex) != 64 ||
+    const char *hex = sc_config.key_hex;
+    if (!sc_command_auth_ready() || strlen(hex) != 64 ||
         strspn(hex, "0123456789abcdefABCDEF") != 64) {
         return false;
     }
@@ -118,17 +104,6 @@ static bool decode_key(void)
 
 void station_payment_init(void)
 {
-    ESP_ERROR_CHECK(gpio_set_level(RELAY, 0));
-    gpio_config_t config = {
-        .pin_bit_mask = 1ULL << RELAY,
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_down_en = GPIO_PULLDOWN_ENABLE,
-    };
-    ESP_ERROR_CHECK(gpio_config(&config));
-    ESP_ERROR_CHECK(gpio_set_level(RELAY, 0));
-
-    // An NVS failure must never erase the replay journal.
-    ESP_ERROR_CHECK(nvs_flash_init());
     inbox = xQueueCreate(INBOX_CAPACITY, sizeof(packet_t));
     boot_id = esp_random();
     if (!inbox || !decode_key() || nvs_open("sc_payment", NVS_READWRITE, &nvs) != ESP_OK) {
@@ -255,41 +230,64 @@ static bool valid_message_id(const char *id)
         strspn(id + 17, "0123456789abcdef") == 8;
 }
 
+static void payment_topic(char topic[96], const char *kind)
+{
+    snprintf(topic, 96, PAYMENT_PREFIX "%s/%s", ROUTE, kind);
+}
+
 static void send_ack(esp_mqtt_client_handle_t client, const char *kind, const char *reference, bool accepted)
 {
     char id[26], signature[65], canonical[240], json[400];
     const char *status = accepted ? "SUCCESS" : "FAILED";
     bool station = !strcmp(kind, "station");
     message_id(id);
-    snprintf(canonical, sizeof(canonical), "SC-PAYMENT-1\nack\n2\n%s\n%s\n%s\n%s\n%s\n%s%s",
-             id, ROUTE, DEVICE, reference, kind, status, station ? "\n" FW_VERSION : "");
+    snprintf(canonical, sizeof(canonical), "SC-PAYMENT-1\nack\n2\n%s\n%s\n%s\n%s\n%s\n%s%s%s",
+             id, ROUTE, DEVICE, reference, kind, status, station ? "\n" : "", station ? FW_VERSION : "");
     if (!sign(signature, canonical)) {
         return;
     }
     snprintf(json, sizeof(json),
              "{\"protocol_version\":2,\"message_id\":\"%s\",\"device\":\"%s\",\"logical_device\":\"%s\","
-             "\"acked_message_id\":\"%s\",\"acked_type\":\"%s\",\"status\":\"%s\",\"signature\":\"%s\"%s}",
+             "\"acked_message_id\":\"%s\",\"acked_type\":\"%s\",\"status\":\"%s\",\"signature\":\"%s\"%s%s%s}",
              id, ROUTE, DEVICE, reference, kind, status, signature,
-             station ? ",\"firmware_version\":\"" FW_VERSION "\"" : "");
-    esp_mqtt_client_enqueue(client, PAYMENT "ack", json, 0, 1, 0, true);
+             station ? ",\"firmware_version\":\"" : "", station ? FW_VERSION : "", station ? "\"" : "");
+    char topic[96];
+    payment_topic(topic, "ack");
+    esp_mqtt_client_enqueue(client, topic, json, 0, 1, 0, true);
 }
 
 static bool safe_meter(const power_meter_t *meter)
 {
-    return meter && isfinite(meter->Vrms) && isfinite(meter->Irms) && isfinite(meter->P)
-        && meter->Vrms >= 0 && meter->Vrms <= 500 && meter->Irms >= 0 && meter->Irms <= 100
-        && meter->P >= 0 && meter->P <= 50000;
+    return meter && isfinite(meter->Vrms) && isfinite(meter->Irms) && isfinite(meter->P);
 }
 
 static void finish(phase_t phase)
 {
     ESP_ERROR_CHECK(gpio_set_level(RELAY, 0));
     relay_on = false;
+    sc_log("INFO", "RELAY_OFF", "Charging relay OFF");
+    if (phase == DONE) {
+        sc_log("INFO", "CHARGE_COMPLETED", "Relay OFF, charging completed");
+    } else {
+        sc_log("WARN", "CHARGING_STOPPED", "Session interrupted; relay OFF");
+    }
     ESP_LOGI(TAG, "%s session %s; relay off", phase == DONE ? "Finished" : "Aborted", journal.session);
     journal.phase = phase;
     persist();
     reset_report();
     display_show_done();
+}
+
+void station_payment_check_connection(void)
+{
+    if (!relay_on) {
+        return;
+    }
+    int64_t us = esp_timer_get_time();
+    if (!sc_network_ready() || provisioning_active() || charging_epoch != sc_network_epoch() ||
+        time(NULL) >= last_binding || us >= binding_deadline_us || us - started_us >= MAX_CHARGE_US) {
+        finish(ABORTED);
+    }
 }
 
 static void clear_session(void)
@@ -320,7 +318,7 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
 
     const char *id = field(obj, "message_id", 25);
     const char *device = field(obj, "device", 31);
-    const char *logical = field(obj, "logical_device", 8);
+    const char *logical = field(obj, "logical_device", 31);
     const char *signature = field(obj, "signature", 64);
     if (!valid_message_id(id) || !device || strcmp(device, ROUTE) ||
         !logical || strcmp(logical, DEVICE) || number(obj, "protocol_version") != 2) {
@@ -394,7 +392,7 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
         bool accepted = start ? journal.phase == CHARGING || journal.phase == DONE
                               : assigned && journal.phase == QR;
         send_ack(client, kind, id, accepted);
-    } else if (command_seq > journal.web_seq && assigned && last_binding > now && safe_meter(meter)) {
+    } else if (command_seq > journal.web_seq && assigned && last_binding > now && safe_meter(meter) && sc_network_ready() && !provisioning_active()) {
         bool can_start = start && journal.phase == QR && journal.qr_expiry > now &&
             !strcmp(session, journal.session) && !relay_on;
         bool can_show = qr && (journal.phase == IDLE ||
@@ -416,6 +414,11 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
                     display_show_charging(AMOUNT, TARGET_WH);
                     if (gpio_set_level(RELAY, 1) == ESP_OK) {
                         relay_on = true;
+                        charging_epoch = sc_network_epoch();
+                        have_previous_power = false;
+                        sc_log("INFO", "RELAY_ON", "Charging relay ON");
+                        sc_log("INFO", "PAYMENT_ACCEPTED", "Authenticated payment accepted");
+                        sc_log("INFO", "CHARGING_STARTED", "Charging session started");
                         ESP_LOGI(TAG, "Charging session %s", journal.session);
                         energy_wh = 0;
                         measured_us = started_us = esp_timer_get_time();
@@ -433,24 +436,6 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
         }
     }
     cJSON_Delete(obj);
-}
-
-static void heartbeat(esp_mqtt_client_handle_t client, int64_t uptime_us, bool sensor_ok)
-{
-    char id[26], json[520];
-    wifi_ap_record_t ap;
-    int rssi = esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0;
-    message_id(id);
-    snprintf(json, sizeof(json),
-        "{\"protocol_version\":2,\"message_type\":\"heartbeat\",\"message_id\":\"%s\","
-        "\"device\":\"%s\",\"logical_device\":\"%s\",\"firmware_version\":\"" FW_VERSION "\","
-        "\"uptime_ms\":%lld,\"free_heap\":%lu,\"min_free_heap\":%lu,\"rssi\":%d,"
-        "\"dropped_messages\":0,\"reset_reason\":%d,\"mqtt_connected\":true,"
-        "\"relay_on\":%s,\"sensor_status\":\"%s\",\"display_status\":\"OK\",\"mode\":\"NORMAL\"}",
-        id, ROUTE, DEVICE, (long long)(uptime_us / 1000),
-        (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size(),
-        rssi > 0 ? 0 : rssi, esp_reset_reason(), relay_on ? "true" : "false", sensor_ok ? "OK" : "ERROR");
-    esp_mqtt_client_enqueue(client, HEARTBEAT, json, 0, 1, 0, true);
 }
 
 static void publish_state(esp_mqtt_client_handle_t client, int64_t now, bool sync)
@@ -483,8 +468,8 @@ static void publish_state(esp_mqtt_client_handle_t client, int64_t now, bool syn
                  report_id, ROUTE, DEVICE, session, status, energy,
                  (long long)report_expiry, (long long)state_seq, signature);
     }
-    char topic[sizeof(PAYMENT "state")];
-    snprintf(topic, sizeof(topic), PAYMENT "%s", report_kind);
+    char topic[96];
+    payment_topic(topic, report_kind);
     esp_mqtt_client_enqueue(client, topic, report_json, 0, 1, 0, true);
 }
 
@@ -493,22 +478,30 @@ void station_payment_tick(esp_mqtt_client_handle_t client, const power_meter_t *
     static bool was_online;
     static bool sync_pending;
     static bool restored;
-    static int64_t next_heartbeat_us;
+
 
     int64_t now = time(NULL);
     int64_t us = esp_timer_get_time();
-    bool connected = client && atomic_load(&online);
+    bool connected = client && atomic_load(&online) && sc_network_ready() && !provisioning_active();
     bool clock_ok = now >= 1700000000;
     bool meter_ok = safe_meter(meter);
 
+    station_payment_check_connection();
     if (relay_on) {
         int64_t elapsed = us - measured_us;
-        if (!storage_ok || !clock_ok || !meter_ok || now >= last_binding || us >= binding_deadline_us ||
-            elapsed > 3000000 || us - started_us >= MAX_CHARGE_US) {
+        if (!storage_ok || !clock_ok || !meter_ok || !connected || elapsed > 3000000) {
             finish(ABORTED);
         } else {
             measured_us = us;
-            energy_wh += meter->P * elapsed / 3600000000.0;
+            double dt = elapsed / 1000000.0;
+            double power = have_previous_power ? (previous_power + meter->P) * 0.5 : meter->P;
+            double delta = power * dt / 3600.0;
+            if (delta >= 0 && isfinite(delta)) {
+                energy_wh += delta;
+                lifetime_wh += delta;
+            }
+            previous_power = meter->P;
+            have_previous_power = true;
             display_update_energy(energy_wh, TARGET_WH);
             if (energy_wh >= TARGET_WH) {
                 finish(DONE);
@@ -523,12 +516,7 @@ void station_payment_tick(esp_mqtt_client_handle_t client, const power_meter_t *
     } else if (!was_online) {
         was_online = true;
         sync_pending = true;
-        next_heartbeat_us = 0;
         reset_report();
-    }
-    if (connected && valid_route() && us >= next_heartbeat_us) {
-        heartbeat(client, us, meter_ok);
-        next_heartbeat_us = us + 8000000;
     }
     if (assigned && (!storage_ok || !clock_ok || now >= last_binding || us >= binding_deadline_us)) {
         assigned = false;
@@ -550,7 +538,7 @@ void station_payment_tick(esp_mqtt_client_handle_t client, const power_meter_t *
          xQueueReceive(inbox, &packet, 0) == pdTRUE; count++) {
         process_packet(client, &packet, now, meter);
     }
-    if (!restored && assigned && journal.phase == QR) {
+    if (!restored && connected && assigned && journal.phase == QR) {
         restored = display_show_vietqr(journal.payload);
     }
     bool reportable = journal.phase == DONE || journal.phase == ABORTED ||
@@ -565,12 +553,14 @@ void station_payment_tick(esp_mqtt_client_handle_t client, const power_meter_t *
 void station_payment_mqtt_event(esp_mqtt_event_handle_t event)
 {
     if (event->event_id == MQTT_EVENT_CONNECTED) {
-        if (inbox && valid_route()) {
+        if (inbox && sc_command_auth_ready()) {
             xQueueReset(inbox);
-            esp_mqtt_client_subscribe(event->client, PAYMENT "station", 1);
-            esp_mqtt_client_subscribe(event->client, PAYMENT "qr", 1);
-            esp_mqtt_client_subscribe(event->client, PAYMENT "start", 1);
-            esp_mqtt_client_subscribe(event->client, PAYMENT "ack", 1);
+            const char *kinds[] = {"station", "qr", "start", "ack"};
+            for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+                char topic[96];
+                payment_topic(topic, kinds[i]);
+                esp_mqtt_client_subscribe(event->client, topic, 1);
+            }
         }
         atomic_store(&online, true);
     } else if (event->event_id == MQTT_EVENT_DISCONNECTED) {
@@ -580,14 +570,13 @@ void station_payment_mqtt_event(esp_mqtt_event_handle_t event)
                event->data_len > 0 && (size_t)event->data_len < sizeof(((packet_t *)0)->json) &&
                !memchr(event->data, 0, event->data_len)) {
         const char *kinds[] = {"station", "qr", "start", "ack"};
-        size_t prefix_len = sizeof(PAYMENT) - 1;
-        if ((size_t)event->topic_len <= prefix_len || strncmp(event->topic, PAYMENT, prefix_len)) {
+        if (!event->topic) {
             return;
         }
-        const char *kind = event->topic + prefix_len;
-        size_t length = event->topic_len - prefix_len;
         for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
-            if (length == strlen(kinds[i]) && !strncmp(kind, kinds[i], length)) {
+            char topic[96];
+            payment_topic(topic, kinds[i]);
+            if ((size_t)event->topic_len == strlen(topic) && !strncmp(event->topic, topic, strlen(topic))) {
                 packet_t packet = {0};
                 strcpy(packet.kind, kinds[i]);
                 memcpy(packet.json, event->data, event->data_len);
@@ -597,3 +586,7 @@ void station_payment_mqtt_event(esp_mqtt_event_handle_t event)
         }
     }
 }
+
+bool station_payment_charging(void) { return relay_on; }
+double station_payment_energy(void) { return energy_wh; }
+double station_payment_lifetime_energy(void) { return lifetime_wh; }

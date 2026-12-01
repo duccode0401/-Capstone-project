@@ -1,4 +1,4 @@
-# Build và chuyển sang firmware SmartCharge một ứng dụng
+# Build và nạp firmware SmartCharge 2.1
 
 Firmware dùng ESP-IDF 5.5.1, ESP32-WROOM-32 và flash 4 MB. OTA/Recovery đã bị loại bỏ. Broker cố định là `mqtts://broker.emqx.io:8883`, TLS luôn xác minh bằng certificate bundle của ESP-IDF.
 
@@ -6,10 +6,9 @@ Firmware dùng ESP-IDF 5.5.1, ESP32-WROOM-32 và flash 4 MB. OTA/Recovery đã b
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass -Force
-Set-Location 'D:\-Capstone-project-main\firmware 1.0'
+Set-Location 'D:\Capstone-project-latest\firmware 1.0'
 . .\load-esp-idf.ps1
 idf.py --version
-idf.py -B build-smartcharge fullclean
 idf.py -B build-smartcharge build
 python tools\verify_builds.py
 python -m unittest discover -s tests -v
@@ -41,7 +40,7 @@ MQTT_BROKER=broker.emqx.io
 MQTT_PORT=8883
 ```
 
-Nếu giữ NVS cũ khi migration, firmware tạo alias một lần ở lần boot đầu, lưu vào key NVS `mqtt_alias` và dùng lại qua mọi lần reboot. Xem alias không bí mật bằng UART dòng `Public route alias=...` hoặc lệnh `STATUS`.
+Khi nâng cấp, giữ nguyên NVS để dùng lại alias, khóa, và Wi-Fi đã lưu. Với dữ liệu cũ chưa có alias, firmware tạo alias khi boot và lưu bền vững vào NVS. Xem alias không bí mật bằng UART dòng `Public route alias=...` hoặc lệnh `STATUS`.
 
 ## Migration từ layout Recovery + OTA
 
@@ -79,4 +78,14 @@ iot/charge_station/test/<alias>/heartbeat
 iot/charge_station/test/<alias>/ack
 ```
 
-Payload dùng `device=<alias>` để định tuyến và `logical_device=ESP32_001` cho danh tính nghiệp vụ. Web chỉ xử lý telemetry IDLE, log allowlist và heartbeat trong Public Test Mode; ACK không bao giờ xác nhận thanh toán hoặc cấp quyền relay.
+Payload dùng `device=<alias>` để định tuyến và `logical_device=ESP32_001` cho danh tính nghiệp vụ. Web xử lý telemetry IDLE, log allowlist và heartbeat trên các topic giám sát. VietQR sử dụng namespace thanh toán riêng trên cùng broker công cộng.
+
+## VietQR trên broker công cộng
+
+Django và ESP cùng dùng `broker.emqx.io:8883`. Trong Web, đặt
+`STATION_PAYMENT_MODE=live`, để trống `STATION_PAYMENT_MQTT_BROKER`, đặt alias
+và mã logic theo thiết bị đã provision rồi nhập cùng khóa `key_hex` dưới
+`STATION_PAYMENT_KEY_<mã logic>`. Cấu hình SePay và gán trụ cho bản ghi có alias
+đúng trong Admin. ESP cần xác nhận gán trụ rồi báo READY trước khi Web tạo mã
+VietQR 10.000đ. LCD dùng cùng mã với Web, chuyển sang Live Monitor sau START
+hợp lệ và trở lại trang thanh toán sau khi Web xác nhận DONE.

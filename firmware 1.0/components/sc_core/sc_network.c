@@ -64,6 +64,10 @@ static char mqtt_base[64];
 static bool headless;
 static bool server_v2_seen;
 static esp_mqtt_client_handle_t client;
+static void (*payment_handler)(esp_mqtt_event_handle_t);
+
+void sc_set_payment_handler(void (*handler)(esp_mqtt_event_handle_t)) { payment_handler=handler; }
+esp_mqtt_client_handle_t sc_payment_client(void) { return client; }
 static EventGroupHandle_t network;
 static atomic_uint dropped,connection_epoch;
 static char mqtt_client_id[32];
@@ -220,6 +224,7 @@ static void mqtt_error(const esp_mqtt_error_codes_t *error)
 static void mqtt_event(void *arg,esp_event_base_t base,int32_t id,void *data)
 {
     esp_mqtt_event_handle_t e=data;
+    if(payment_handler) payment_handler(e);
     if(id==MQTT_EVENT_PUBLISHED) {
         ack_event_t ack={.packet=e->msg_id};
         if(xQueueSend(ack_queue,&ack,0)!=pdTRUE) atomic_fetch_add(&dropped,1);
@@ -231,8 +236,6 @@ static void mqtt_event(void *arg,esp_event_base_t base,int32_t id,void *data)
         if(sc_serial_debug()) ESP_LOGI("MQTT","CONNECTED ACK topic=%s",ack_topic);
         else ESP_LOGI("MQTT","CONNECTED");
         xEventGroupSetBits(network,MQTT_UP);
-        if(sc_command_auth_ready() && esp_mqtt_client_subscribe(client,SC_BASE "orders",1)<0)
-            sc_log("WARN","MQTT_ERROR","Order subscription enqueue failed");
         sc_log("INFO","MQTT_CONNECTED","MQTT session connected");
     } else if(id==MQTT_EVENT_DISCONNECTED) {
         xEventGroupClearBits(network,MQTT_UP);

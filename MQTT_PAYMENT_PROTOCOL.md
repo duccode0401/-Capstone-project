@@ -1,16 +1,16 @@
 # SmartCharge MQTT payment contract
 
-Protocol revision **SC-PAYMENT-1** uses the existing JSON envelope `protocol_version=2`. This document describes the wire contract for Django and ESP32. Firmware 2.10 under `firmware/` implements the public and private MQTT profiles.
+Protocol revision **SC-PAYMENT-1** uses the existing JSON envelope `protocol_version=2`. This document describes the wire contract for Django and ESP32. Firmware 2.1 under `firmware 1.0/` implements the public MQTT profile with the existing device provisioning flow.
 
 ## Transport and identity
 
-Namespace `iot/charge_station/v1/payment/{routing_id}/{kind}`. Each station has one logical device ID such as `ESP32_001`, one unique routing ID (the MQTT alias or logical ID), one independently provisioned 32-byte secret and port 1. Device and Web verify topic, routing ID and logical ID against their configured binding. Secrets are 64 hexadecimal characters in Web configuration and decoded to raw bytes for HMAC. Use TLS with server certificate validation. In public mode, monitoring and payment use `broker.emqx.io:8883`. The firmware sends its exact provisioned `SC_TEST_…` alias as the routing ID and its `ESP_NNNN` code as the logical ID. On the public broker other clients can see payloads and interrupt delivery. The private HMAC key authenticates commands and device state. On a private broker, restrict the device's topics with ACLs.
+Namespace `iot/charge_station/v1/payment/{routing_id}/{kind}`. Each station has one logical device ID such as `ESP32_001`, one unique routing ID (the MQTT alias or logical ID), one independently provisioned 32-byte secret and port 1. Device and Web verify topic, routing ID and logical ID against their configured binding. Secrets are 64 hexadecimal characters in Web configuration and decoded to raw bytes for HMAC. Use TLS with server certificate validation. In public mode, monitoring and payment use `broker.emqx.io:8883`. The firmware sends its exact provisioned `SC_TEST_…` alias as the routing ID and the device code provisioned in NVS as the logical ID. On the public broker other clients can see payloads and interrupt delivery. The private HMAC key authenticates commands and device state. On a private broker, restrict the device's topics with ACLs.
 
 Use QoS 1 and `retain=false` for all payment messages. Keep telemetry, heartbeat, logs and their ACK topics unchanged. The payment ACK is a signed application response. MQTT PUBACK records broker delivery only.
 
 ## Fields and direction
 
-Every message has these fields in canonical order: `protocol_version`, `message_id`, `device`, `logical_device`. `message_id` follows the v2 format, with 16 lower-case hex digits and 8 lower-case hex digits separated by a hyphen for Web messages. Legacy 8+8 hexadecimal IDs are accepted for ESP32. IDs are unique per device across topics and directions. Routing ID uses 1–31 ASCII letters, digits, dots, underscores or hyphens. Web supports logical IDs `ESP_NNNN` and legacy `ESP32_NNN`. Firmware 2.10 uses the same `ESP_NNNN` value for routing and logical IDs on the private broker.
+Every message has these fields in canonical order: `protocol_version`, `message_id`, `device`, `logical_device`. `message_id` follows the v2 format, with 16 lower-case hex digits and 8 lower-case hex digits separated by a hyphen for Web messages. Legacy 8+8 hexadecimal IDs are accepted for ESP32. IDs are unique per device across topics and directions. Routing ID uses 1–31 ASCII letters, digits, dots, underscores or hyphens. Web supports logical IDs `ESP_NNNN` and legacy `ESP32_NNN`. The unified public firmware preserves the provisioned logical ID and uses the provisioned public alias for routing.
 
 | Kind | Direction | Additional fields in canonical order |
 |---|---|---|

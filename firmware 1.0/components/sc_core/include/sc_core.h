@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 #include "cJSON.h"
+#include "mqtt_client.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -38,3 +39,6 @@ void sc_log(const char *level, const char *event, const char *message);
 void sc_memory_log(void);
 void sc_wait_outbox(unsigned timeout_ms);
 uint32_t sc_dropped_messages(void);
+
+void sc_set_payment_handler(void (*handler)(esp_mqtt_event_handle_t));
+esp_mqtt_client_handle_t sc_payment_client(void);
