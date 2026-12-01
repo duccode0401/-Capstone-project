@@ -57,7 +57,7 @@ Chỉ thêm `--nvs provisioning\device\nvs.bin` khi chủ động thay NVS. Khô
 
 ## Đổi Wi-Fi bằng điện thoại
 
-Khi chưa có Wi-Fi hoặc kết nối thất bại đủ số lần, LCD hiện SSID `SmartCharge-XXXXXX` và mật khẩu Setup riêng. Kết nối điện thoại vào AP đó, mở `http://192.168.4.1`, chọn Wi-Fi 2.4 GHz và nhập mật khẩu Wi-Fi cùng mật khẩu Setup.
+Khi chưa có Wi-Fi hoặc kết nối thất bại đủ số lần, LCD hiện SSID `SmartCharge-XXXXXX` và mật khẩu cố định `12345678`. Dùng mật khẩu này để kết nối điện thoại vào mạng của ESP. Mở `http://192.168.4.1`, chọn Wi-Fi 2.4 GHz và chỉ nhập mật khẩu của mạng đã chọn.
 
 Firmware thử kết nối trước. Chỉ sau khi nhận IP mới ghi Wi-Fi vào NVS. Mật khẩu Wi-Fi cũ không hiển thị lại. Setup Mode mặc định hết hạn sau 10 phút và relay luôn OFF. Có thể đổi timeout/số lần thử trong `Component config -> SmartCharge`.
 

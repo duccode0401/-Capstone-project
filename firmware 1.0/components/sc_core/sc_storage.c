@@ -13,7 +13,6 @@
 #include "sc_core.h"
 
 static nvs_handle_t store;
-static char setup_password[17];
 
 static bool valid_device(const char *value)
 {
@@ -44,13 +43,6 @@ static esp_err_t load_string(const char *key,char *output,size_t capacity)
     esp_err_t error=nvs_get_str(store,key,output,&size);
     if(error!=ESP_OK) output[0]=0;
     return error;
-}
-
-static void create_setup_password(void)
-{
-    static const char alphabet[]="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-    for(size_t i=0;i<12;i++) setup_password[i]=alphabet[esp_random()%(sizeof(alphabet)-1)];
-    setup_password[12]=0;
 }
 
 static void create_mqtt_alias(void)
@@ -105,13 +97,6 @@ esp_err_t storage_init(void)
     sc_config.command_auth_ready=strlen(sc_config.key_hex)==64 &&
         strspn(sc_config.key_hex,"0123456789abcdefABCDEF")==64;
 
-    if(load_string("setup_pass",setup_password,sizeof(setup_password))!=ESP_OK || strlen(setup_password)<8) {
-        create_setup_password();
-        error=nvs_set_str(store,"setup_pass",setup_password);
-        if(error==ESP_OK) error=nvs_commit(store);
-        if(error!=ESP_OK) return error;
-        ESP_LOGI("STORAGE","Generated a dedicated Setup Mode password");
-    }
     ESP_LOGI("STORAGE","NVS loaded; Wi-Fi=%s command_auth=%s alias=%s",
              sc_config.ssid[0]?"configured":"missing",sc_config.command_auth_ready?"ready":"disabled",
              sc_config.mqtt_alias);
@@ -133,5 +118,3 @@ esp_err_t storage_save_wifi(const char *ssid,const char *password)
     }
     return error;
 }
-
-const char *storage_setup_password(void) { return setup_password; }

@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <stdio.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,13 +10,19 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_netif.h"
+#include "esp_random.h"
+#include "lwip/sockets.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "sc_core.h"
 #include "sdkconfig.h"
 #include "sc_storage.h"
 
+#define SETUP_AP_PASSWORD "12345678"
+
 static httpd_handle_t server;
+static char setup_token[17];
 static esp_timer_handle_t setup_timer;
 static bool setup_mode,testing;
 static unsigned failures,test_failures;
@@ -76,18 +83,22 @@ static bool form_value(const char *body,const char *key,char *out,size_t capacit
     return false;
 }
 
-static bool setup_key_valid(const char *value)
+static bool setup_request(httpd_req_t *request)
 {
-    const char *expected=storage_setup_password();
-    size_t a=strlen(value),b=strlen(expected);
-    unsigned difference=(unsigned)(a^b);
-    for(size_t i=0;i<b;i++) difference|=(unsigned char)expected[i]^
-        (unsigned char)(i<a?value[i]:0);
-    return difference==0;
+    esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    esp_netif_ip_info_t info;
+    struct sockaddr_in local = {0};
+    socklen_t length = sizeof(local);
+    return setup_mode && ap && esp_netif_get_ip_info(ap, &info) == ESP_OK &&
+        getsockname(httpd_req_to_sockfd(request), (struct sockaddr *)&local, &length) == 0 &&
+        local.sin_family == AF_INET && local.sin_addr.s_addr == info.ip.addr;
 }
 
 static esp_err_t root_handler(httpd_req_t *request)
 {
+    if (!setup_request(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, "Connect to the SmartCharge setup Wi-Fi");
+    }
     wifi_scan_config_t scan={.show_hidden=false};
     uint16_t count=0;
     wifi_ap_record_t access_points[12];
@@ -100,7 +111,11 @@ static esp_err_t root_handler(httpd_req_t *request)
     httpd_resp_sendstr_chunk(request,"<!doctype html><meta name=viewport content='width=device-width'>"
         "<title>SmartCharge Wi-Fi</title><h2>SmartCharge Wi-Fi Setup</h2>"
         "<p>Select a network. The saved password is never displayed.</p>"
-        "<form method=post action=/configure><label>Wi-Fi:</label><select name=ssid>");
+        "<form method=post action=/configure>");
+    char hidden[80];
+    snprintf(hidden, sizeof(hidden), "<input type=hidden name=token value=%s>", setup_token);
+    httpd_resp_sendstr_chunk(request,hidden);
+    httpd_resp_sendstr_chunk(request,"<label>Wi-Fi:</label><select name=ssid>");
     for(uint16_t i=0;i<count;i++) {
         char escaped[140];
         size_t used=0;
@@ -120,25 +135,29 @@ static esp_err_t root_handler(httpd_req_t *request)
     }
     httpd_resp_sendstr_chunk(request,"</select><br><label>Wi-Fi password:</label>"
         "<input type=password name=password maxlength=64 autocomplete=new-password><br>"
-        "<label>Setup password:</label><input type=password name=setup_key maxlength=16><br>"
         "<button type=submit>Test and save</button></form>");
     return httpd_resp_sendstr_chunk(request,NULL);
 }
 
 static esp_err_t configure_handler(httpd_req_t *request)
 {
+    if (!setup_request(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, "Connect to the SmartCharge setup Wi-Fi");
+    }
     if(request->content_len<=0 || request->content_len>256) {
         httpd_resp_send_err(request,HTTPD_400_BAD_REQUEST,"Invalid request"); return ESP_OK;
     }
-    char body[257],key[17];
+    char body[257],token[sizeof(setup_token)];
     int received=httpd_req_recv(request,body,request->content_len);
     if(received!=request->content_len) {
         httpd_resp_send_err(request,HTTPD_400_BAD_REQUEST,"Incomplete request"); return ESP_OK;
     }
     body[received]=0;
+    if (!form_value(body,"token",token,sizeof(token)) || strcmp(token,setup_token)) {
+        return httpd_resp_send_err(request,HTTPD_403_FORBIDDEN,"Reload the Wi-Fi setup page");
+    }
     if(!form_value(body,"ssid",candidate_ssid,sizeof(candidate_ssid)) || !candidate_ssid[0] ||
-       !form_value(body,"password",candidate_password,sizeof(candidate_password)) ||
-       !form_value(body,"setup_key",key,sizeof(key)) || !setup_key_valid(key)) {
+       !form_value(body,"password",candidate_password,sizeof(candidate_password))) {
         memset(candidate_password,0,sizeof(candidate_password));
         httpd_resp_send_err(request,HTTPD_403_FORBIDDEN,"Invalid setup data"); return ESP_OK;
     }
@@ -157,7 +176,6 @@ static esp_err_t configure_handler(httpd_req_t *request)
     esp_err_t error=esp_wifi_set_config(WIFI_IF_STA,&station);
     if(error==ESP_OK) error=esp_wifi_connect();
     memset(body,0,sizeof(body));
-    memset(key,0,sizeof(key));
     if(error!=ESP_OK) {
         testing=false;
         memset(candidate_password,0,sizeof(candidate_password));
@@ -177,7 +195,7 @@ static esp_err_t begin_setup(void)
     snprintf(ap_ssid,sizeof(ap_ssid),"SmartCharge-%02X%02X%02X",mac[3],mac[4],mac[5]);
     wifi_config_t ap={0};
     strcpy((char *)ap.ap.ssid,ap_ssid);
-    strcpy((char *)ap.ap.password,storage_setup_password());
+    strcpy((char *)ap.ap.password,SETUP_AP_PASSWORD);
     ap.ap.ssid_len=strlen(ap_ssid);
     ap.ap.channel=1;
     ap.ap.max_connection=2;
@@ -187,6 +205,7 @@ static esp_err_t begin_setup(void)
     httpd_config_t config=HTTPD_DEFAULT_CONFIG();
     config.stack_size=4096;
     config.max_open_sockets=2;
+    snprintf(setup_token, sizeof(setup_token), "%08" PRIx32 "%08" PRIx32, esp_random(), esp_random());
     ESP_RETURN_ON_ERROR(httpd_start(&server,&config),"WIFI","HTTP server failed");
     const httpd_uri_t root={.uri="/",.method=HTTP_GET,.handler=root_handler};
     const httpd_uri_t configure={.uri="/configure",.method=HTTP_POST,.handler=configure_handler};
@@ -196,7 +215,7 @@ static esp_err_t begin_setup(void)
     ESP_ERROR_CHECK(esp_timer_start_once(setup_timer,(int64_t)CONFIG_SC_SETUP_TIMEOUT_MINUTES*60*1000000));
     ESP_LOGW("WIFI","Setup Mode active: SSID=%s URL=http://192.168.4.1 timeout=%d min",
              ap_ssid,CONFIG_SC_SETUP_TIMEOUT_MINUTES);
-    if(show_setup) show_setup(ap_ssid,storage_setup_password());
+    if(show_setup) show_setup(ap_ssid,SETUP_AP_PASSWORD);
     return ESP_OK;
 }
 

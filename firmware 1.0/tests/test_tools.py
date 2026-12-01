@@ -25,7 +25,7 @@ class ToolTests(unittest.TestCase):
             root = Path(directory)
             config = root / "config.json"
             config.write_text(json.dumps({"device": "ESP32_TEST", "ssid": "test-network",
-                                          "password": "wifi-test-only"}))
+                                          "password": "wifi-test-only", "setup_password": "legacy-only"}))
             output = root / "out"
             result = subprocess.run([sys.executable, str(ROOT / "tools/provision.py"),
                 "--config", str(config), "--out", str(output)], capture_output=True, text=True)
@@ -35,10 +35,11 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(secret["broker"], "mqtts://broker.emqx.io:8883")
             self.assertRegex(secret["mqtt_alias"], r"^SC_TEST_[a-f0-9]{16}$")
             self.assertEqual(len(bytes.fromhex(secret["key_hex"])), 32)
-            self.assertGreaterEqual(len(secret["setup_password"]), 8)
+            self.assertNotIn("setup_password", secret)
+            self.assertNotIn("setup_pass", (output / "nvs.csv").read_text())
             terminal = result.stdout + result.stderr
             self.assertNotIn(secret["key_hex"], terminal)
-            self.assertNotIn(secret["setup_password"], terminal)
+            self.assertNotIn("legacy-only", terminal)
             self.assertNotIn(secret["password"], terminal)
             self.assertIn(f"MQTT_PUBLIC_TEST_DEVICE={secret['mqtt_alias']}", terminal)
 
