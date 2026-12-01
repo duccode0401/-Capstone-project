@@ -473,6 +473,48 @@ static void publish_state(esp_mqtt_client_handle_t client, int64_t now, bool syn
     esp_mqtt_client_enqueue(client, topic, report_json, 0, 1, 0, true);
 }
 
+static void log_station_status(bool connected, bool clock_ok, int64_t now)
+{
+    enum station_status { OFFLINE, PAYMENT_UNAVAILABLE, WAITING_CLOCK, WAITING_WEB, UNASSIGNED, ASSIGNED };
+    static enum station_status previous;
+    enum station_status status = OFFLINE;
+    if (connected) {
+        if (!storage_ok) {
+            status = PAYMENT_UNAVAILABLE;
+        } else if (!clock_ok) {
+            status = WAITING_CLOCK;
+        } else if (assigned) {
+            status = ASSIGNED;
+        } else if (last_binding > now && binding_deadline_us > esp_timer_get_time()) {
+            status = UNASSIGNED;
+        } else {
+            status = WAITING_WEB;
+        }
+    }
+
+    if (status == previous) {
+        return;
+    }
+    previous = status;
+    switch (status) {
+    case PAYMENT_UNAVAILABLE:
+        ESP_LOGW(TAG, "MQTT da ket noi; kiem tra khoa HMAC va NVS cua %s", DEVICE);
+        break;
+    case WAITING_CLOCK:
+        ESP_LOGI(TAG, "MQTT da ket noi; dang cho dong bo gio truoc khi nhan gan tru");
+        break;
+    case WAITING_WEB:
+        ESP_LOGI(TAG, "Dang cho web xac nhan gan tru sac (%s)", DEVICE);
+        break;
+    case UNASSIGNED:
+        ESP_LOGW(TAG, "Chua tao tru sac tren web cho %s (MQTT alias: %s)", DEVICE, ROUTE);
+        break;
+    case OFFLINE:
+    case ASSIGNED:
+        break;
+    }
+}
+
 void station_payment_tick(esp_mqtt_client_handle_t client, const power_meter_t *meter)
 {
     static bool was_online;
@@ -528,6 +570,7 @@ void station_payment_tick(esp_mqtt_client_handle_t client, const power_meter_t *
         }
     }
     if (!storage_ok || !clock_ok) {
+        log_station_status(connected, clock_ok, now);
         return;
     }
     if (journal.phase == QR && journal.qr_expiry <= now) {
@@ -538,6 +581,7 @@ void station_payment_tick(esp_mqtt_client_handle_t client, const power_meter_t *
          xQueueReceive(inbox, &packet, 0) == pdTRUE; count++) {
         process_packet(client, &packet, now, meter);
     }
+    log_station_status(connected, clock_ok, now);
     if (!restored && connected && assigned && journal.phase == QR) {
         restored = display_show_vietqr(journal.payload);
     }
