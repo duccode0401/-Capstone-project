@@ -5,6 +5,7 @@
   const pay = document.getElementById("station-pay");
   const qr = document.getElementById("station-qr");
   const image = document.getElementById("station-qr-image");
+  const caption = document.getElementById("station-qr-caption");
   const memo = document.getElementById("station-memo");
   let selected = new URLSearchParams(location.search).get("station");
   let request;
@@ -49,6 +50,8 @@
     }
     const src = "data:image/png;base64," + station.qr;
     if (image.getAttribute("src") !== src) image.src = src;
+    image.alt = station.demo ? "Mã QR demo" : "VietQR thanh toán";
+    caption.textContent = station.demo ? "Mã thử nghiệm" : "Nội dung chuyển khoản";
     memo.textContent = station.memo;
     status.textContent = message;
     pay.hidden = true;

@@ -11,7 +11,7 @@
 <body>
   <main class="container">
     <h1 class="title">Thanh toán trạm sạc</h1>
-    <p class="subtitle">10.000đ mỗi phiên</p>
+    <p class="subtitle">{% if demo_mode %}QR thử nghiệm{% else %}10.000đ mỗi phiên{% endif %}</p>
     <details class="station-picker" open>
       <summary class="start-btn">Chọn trụ sạc</summary>
       <form method="get" id="station-picker">
@@ -33,9 +33,9 @@
       </form>
       <div id="station-qr" {% if not selected.qr %}hidden{% endif %}>
         <div class="qr-wrapper">
-          <img id="station-qr-image" class="qr-img" {% if selected.qr %}src="data:image/png;base64,{{ selected.qr }}"{% endif %} alt="VietQR thanh toán">
+          <img id="station-qr-image" class="qr-img" {% if selected.qr %}src="data:image/png;base64,{{ selected.qr }}"{% endif %} alt="{% if selected.demo %}Mã QR demo{% else %}VietQR thanh toán{% endif %}">
         </div>
-        <p class="qr-hint">Nội dung chuyển khoản</p>
+        <p id="station-qr-caption" class="qr-hint">{% if selected.demo %}Mã thử nghiệm{% else %}Nội dung chuyển khoản{% endif %}</p>
         <strong id="station-memo">{{ selected.memo|default_if_none:"" }}</strong>
       </div>
     </section>

@@ -18,6 +18,7 @@ static lv_obj_t *energy_label;
 static lv_obj_t *setup_page;
 static lv_obj_t *setup_text;
 static char station_code[16];
+static bool demo_qr;
 static bool wifi_connected;
 static bool server_connected;
 
@@ -150,7 +151,8 @@ void charge_test_screen_set_station(const char *code)
         snprintf(station_code, sizeof(station_code), "%s", code);
     }
     lv_label_set_text_fmt(station_label, "LIVE  %s", station_code);
-    lv_label_set_text_fmt(qr_label, "%s%s10,000 VND", station_code, *station_code ? "  |  " : "");
+    const char *title = demo_qr ? "DEMO" : "10,000 VND";
+    lv_label_set_text_fmt(qr_label, "%s%s%s", station_code, *station_code ? "  |  " : "", title);
     if (lv_obj_has_flag(qr_frame, LV_OBJ_FLAG_HIDDEN)) {
         const char *waiting = "Waiting for Wi-Fi setup";
         if (server_connected) {
@@ -169,7 +171,9 @@ bool charge_test_screen_set_qr(const char *payload)
     }
     lv_obj_clear_flag(qr_page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(qr_frame, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(qr_status, "Scan VietQR to pay");
+    demo_qr = strncmp(payload, "SMARTCHARGE DEMO - ", sizeof("SMARTCHARGE DEMO - ") - 1) == 0;
+    charge_test_screen_set_station(station_code);
+    lv_label_set_text(qr_status, demo_qr ? "Scan test QR - no payment" : "Scan VietQR to pay");
     return true;
 }
 
@@ -202,6 +206,7 @@ void charge_test_screen_set_mode(charge_screen_mode_t mode)
     if (mode == CHARGE_SCREEN_CHARGING) charge_test_screen_set_charging(0, 0.0f);
     else if (mode == CHARGE_SCREEN_DONE) charge_test_screen_set_done();
     else {
+        demo_qr = false;
         lv_obj_add_flag(qr_frame, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(qr_page, LV_OBJ_FLAG_HIDDEN);
         charge_test_screen_set_station(station_code);

@@ -393,7 +393,8 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
                               : assigned && journal.phase == QR;
         send_ack(client, kind, id, accepted);
     } else if (command_seq > journal.web_seq && assigned && last_binding > now && safe_meter(meter) && sc_network_ready() && !provisioning_active()) {
-        bool can_start = start && journal.phase == QR && journal.qr_expiry > now &&
+        bool demo_qr = strncmp(journal.payload, "SMARTCHARGE DEMO - ", sizeof("SMARTCHARGE DEMO - ") - 1) == 0;
+        bool can_start = start && !demo_qr && journal.phase == QR && journal.qr_expiry > now &&
             !strcmp(session, journal.session) && !relay_on;
         bool can_show = qr && (journal.phase == IDLE ||
             (journal.phase == QR && !strcmp(session, journal.session)));

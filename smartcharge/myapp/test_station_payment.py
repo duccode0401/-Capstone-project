@@ -460,7 +460,7 @@ class StationPaymentTests(TransactionTestCase):
         self.assertEqual([item["label"] for item in response.json()["stations"]], ["Trụ 01", "Trụ 02"])
 
     @override_settings(STATION_PAYMENT_MODE="demo", SEPAY_WEBHOOK_API_KEY="")
-    def test_demo_sends_station_binding_without_payment_commands(self):
+    def test_demo_sends_a_scannable_non_payable_qr(self):
         pump(self.mqtt, auto_issue=True, send_bindings=True)
         published = dict((call.args[0], json.loads(call.args[1])) for call in self.mqtt.publish.call_args_list)
         self.assertEqual(set(published), {f"{wire.PREFIX}/{alias}/station" for alias in ROUTES.values()})
@@ -470,12 +470,30 @@ class StationPaymentTests(TransactionTestCase):
         port = ChargerPort.objects.get(device__device_id="alias-1")
         self.assertEqual(port.payment_state["binding_confirmed_until"], binding["expires_at"])
         self.assertEqual(PaymentOrder.objects.count(), 0)
-        response = self.checkout("ESP_0001")
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "VietQR chưa bật. Web đang ở chế độ demo.")
-        self.assertNotContains(response, "Thử nghiệm")
-        webhook_url = reverse("myapp:sepay_webhook")
-        self.assertEqual(self.client.post(webhook_url).status_code, 404)
+        self.state("alias-1", 1, confirm=False)
+        self.mqtt.reset_mock()
+        pump(self.mqtt, auto_issue=True)
+        order = self.order()
+        topic, payload = self.mqtt.publish.call_args.args
+        self.assertTrue(topic.endswith("/qr"))
+        self.assertEqual(json.loads(payload), order.qr_command)
+        self.assertIsNone(self.checkout("ESP_0001").context["selected"]["qr"])
+
+        self.state("alias-1", 2, "QR_DISPLAYED", order.session_code)
+        selected = self.checkout("ESP_0001").context["selected"]
+        self.assertTrue(selected["demo"])
+        self.assertFalse(selected["can_pay"])
+        self.assertEqual(zxingcpp.read_barcode(
+            Image.open(io.BytesIO(base64.b64decode(selected["qr"]))),
+        ).text, f"SMARTCHARGE DEMO - KHONG THANH TOAN - {order.code}")
+        self.assertIsNone(order.session_id)
+        self.assertEqual(self.client.post(reverse("myapp:sepay_webhook")).status_code, 404)
+        with self.settings(STATION_PAYMENT_MODE="live", SEPAY_WEBHOOK_API_KEY="mock-webhook"):
+            self.assertEqual(self.transfer(order, 991).status_code, 200)
+            order.refresh_from_db()
+            self.assertIsNone(order.session_id)
+            self.assertEqual(StationTransfer.objects.get(transaction_id=991).result, "UNMATCHED")
+
 
 
 class PaymentWireTests(SimpleTestCase):

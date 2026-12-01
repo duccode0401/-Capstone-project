@@ -35,6 +35,8 @@ STATION_ID = re.compile(r"(?:ESP32_[0-9]{3}|ESP_[0-9]{4})")
 MINIMUM_FIRMWARE = "2.1"
 BINDING_SECONDS = 20
 ORDER_LIFETIME = timedelta(minutes=10)
+DEMO_LIFETIME = timedelta(minutes=2)
+DEMO_CODE = re.compile(r"SCD[A-F0-9]{8}")
 MEMO = re.compile(r"(?<![A-Z0-9_])ESP[0-9]{3}_10000_[0-9]{8}_[A-F0-9]{8}(?![A-Z0-9_])")
 CURRENT_MEMO = re.compile(r"(?<![A-Z0-9_])(?:ESP32_[0-9]{3}|ESP[0-9]{4})_10000_[A-F0-9]{8}(?![A-Z0-9_])")
 SHORT_MEMO = re.compile(r"(?<![A-Z0-9_])(ESP[0-9]{3})([0-9]{8})([A-F0-9]{8})(?![A-Z0-9_])")
@@ -104,6 +106,10 @@ def live():
     )
 
 
+def demo():
+    return settings.STATION_PAYMENT_MODE == "demo" and station_mqtt_enabled()
+
+
 def mqtt_connection():
     host, port, username, password, ca_file = _broker_settings()
     return {
@@ -128,7 +134,7 @@ def device_key(logical):
 def subscriptions():
     if not station_mqtt_enabled():
         return []
-    kinds = ("state", "sync", "ack") if live() else ("ack",)
+    kinds = ("state", "sync", "ack") if live() or demo() else ("ack",)
     return [(f"{wire.PREFIX}/{route}/{kind}", 1)
             for route, logical in routes().items() if device_key(logical)
             for kind in kinds]
@@ -198,7 +204,18 @@ def _binding_confirmed(port, now):
 
 def _payable_qr(order):
     memo = order.qr_command.get("payment_content")
-    return memo == order.code and wire.valid_memo(memo)
+    return not DEMO_CODE.fullmatch(order.code) and memo == order.code and wire.valid_memo(memo)
+
+
+def _demo_payload(code):
+    return f"SMARTCHARGE DEMO - KHONG THANH TOAN - {code}"
+
+
+def _allowed_qr(order):
+    if demo():
+        return (bool(DEMO_CODE.fullmatch(order.code))
+                and order.qr_command.get("qr_payload") == _demo_payload(order.code))
+    return live() and _payable_qr(order)
 
 
 def _busy(device):
@@ -225,7 +242,7 @@ def prepare_order(port_id, now):
     if order and order.session_id:
         return None
     if order and order.expires_at > now and order.command_ack != "FAILED":
-        return order if _payable_qr(order) else None
+        return order if _allowed_qr(order) else None
     if order:
         order.station_active = False
         order.save(update_fields=["station_active"])
@@ -236,19 +253,23 @@ def prepare_order(port_id, now):
     if not key:
         return None
     session_code = secrets.token_hex(4).upper()
-    memo = _payment_memo(logical, session_code)
+    demo_mode = demo()
+    if not demo_mode and not live():
+        return None
+    memo = f"SCD{session_code}" if demo_mode else _payment_memo(logical, session_code)
     if not wire.valid_memo(memo):
         return None
     order = PaymentOrder(
         port=port, code=memo,
         session_code=session_code, amount_vnd=AMOUNT,
-        expires_at=now + ORDER_LIFETIME, station_active=True,
+        expires_at=now + (DEMO_LIFETIME if demo_mode else ORDER_LIFETIME), station_active=True,
     )
     port.payment_state["out_seq"] = port.payment_state.get("out_seq", 0) + 1
     order.qr_command = _command(
         port, logical, key, "qr", order, expires_at=int(order.expires_at.timestamp()),
         payment_content=memo,
-        qr_payload=wire.vietqr(settings.STATION_PAYMENT_BANK_BIN, settings.SEPAY_ACCOUNT_NUMBER, AMOUNT, memo),
+        qr_payload=(_demo_payload(memo) if demo_mode else
+                    wire.vietqr(settings.STATION_PAYMENT_BANK_BIN, settings.SEPAY_ACCOUNT_NUMBER, AMOUNT, memo)),
     )
     order.save()
     port.save(update_fields=["payment_state"])
@@ -266,9 +287,10 @@ def _publish_pending(client, port_id, now):
     if not data or data["expires_at"] <= int(now.timestamp()):
         return
     if order.session_id:
-        if order.session.status != "assigned" or not _ready(port, now) or not _displayed(port, order):
+        if (not live() or not _payable_qr(order) or order.session.status != "assigned"
+                or not _ready(port, now) or not _displayed(port, order)):
             return
-    elif (not _available(port.device, now) or not _payable_qr(order)
+    elif (not _available(port.device, now) or not _allowed_qr(order)
           or not _ready(port, now) or _busy(port.device)):
         return
     routing = order.port.device.device_id
@@ -321,7 +343,7 @@ def pump(client, *, auto_issue=False, send_bindings=False):
     try:
         if send_bindings:
             publish_station_bindings(client, timezone.now())
-        if not live():
+        if not (live() or demo()):
             return
         port_ids = list(ports().values_list("pk", flat=True))
     except DatabaseError:
@@ -389,6 +411,9 @@ def _apply(routing, kind, data, now):
         if not port.is_active:
             return
     order = _active(port)
+    if demo() and order and not DEMO_CODE.fullmatch(order.code):
+        if kind != "ack" or data["acked_type"] != "station":
+            return
     if kind == "ack":
         if data["acked_type"] == "station":
             state = port.payment_state
@@ -440,7 +465,11 @@ def receive(client, topic, data):
     if kind in {"state", "sync"} and data.get("status") == "READY" and "session_id" not in data:
         data = {**data, "session_id": ""}
     binding_ack = kind == "ack" and data.get("acked_type") == "station"
-    if (not station_mqtt_enabled() or (not binding_ack and not live()) or key is None
+    demo_message = demo() and (
+        (kind in {"state", "sync"} and data.get("status") in ("READY", "QR_DISPLAYED", "ERROR", "ABORTED"))
+        or (kind == "ack" and data.get("acked_type") == "qr")
+    )
+    if (not station_mqtt_enabled() or not (binding_ack or demo_message or live()) or key is None
             or not wire.verified(key, kind, data, routing, logical, int(now.timestamp()))):
         return
     try:
@@ -529,6 +558,12 @@ def reconcile(event, now):
     return JsonResponse({"success": True})
 
 
+def _order_qr(order):
+    image = io.BytesIO()
+    qrcode.make(order.qr_command["qr_payload"]).save(image, format="PNG")
+    return base64.b64encode(image.getvalue()).decode("ascii")
+
+
 def _selected_station(station, configured, now, requested_session=None):
     result = {"logical": str(station.pk), "status": "Trụ chưa sẵn sàng",
               "qr": None, "memo": None, "can_pay": False}
@@ -539,10 +574,8 @@ def _selected_station(station, configured, now, requested_session=None):
     if not uses_shared_public_broker() and not _supported_version(_reported_firmware(device)):
         result["status"] = f"Thiết bị cần firmware {MINIMUM_FIRMWARE} trở lên"
         return result
-    if settings.STATION_PAYMENT_MODE == "demo":
-        result["status"] = "VietQR chưa bật. Web đang ở chế độ demo."
-        return result
-    if not live():
+    demo_mode = demo()
+    if not (live() or demo_mode):
         result["status"] = "Web chưa cấu hình xong thanh toán VietQR."
         return result
     logical = configured.get(device.device_id)
@@ -551,6 +584,7 @@ def _selected_station(station, configured, now, requested_session=None):
         return result
     port = ports().filter(device=device).first()
     if port is None:
+        result["status"] = "Đang chờ thiết bị xác nhận gán trụ"
         return result
     order = _active(port)
     if (uses_shared_public_broker() and port.payment_state.get("binding_firmware")
@@ -559,6 +593,13 @@ def _selected_station(station, configured, now, requested_session=None):
         return result
     if not _binding_confirmed(port, now) and not (order and order.session_id):
         result["status"] = "Đang chờ thiết bị xác nhận gán trụ"
+        return result
+    if demo_mode:
+        result["status"] = "Đang chờ trụ hiển thị QR demo"
+        if (order and not order.session_id and order.expires_at > now and _allowed_qr(order)
+                and _ready(port, now) and _displayed(port, order)):
+            result.update(status="QR demo. Chỉ dùng để thử quét.", qr=_order_qr(order),
+                          memo=order.code, demo=True)
         return result
     if order and order.session_id:
         if order.session.status == "charging":
@@ -573,10 +614,7 @@ def _selected_station(station, configured, now, requested_session=None):
         result["can_pay"] = bool(payable or port.payment_state.get("status") == "READY")
         show_qr = payable and requested_session == order.session_code
         if show_qr and _displayed(port, order):
-            image = io.BytesIO()
-            qrcode.make(order.qr_command["qr_payload"]).save(image, format="PNG")
-            result.update(status="Chờ thanh toán", qr=base64.b64encode(image.getvalue()).decode("ascii"),
-                          memo=order.code, can_pay=False)
+            result.update(status="Chờ thanh toán", qr=_order_qr(order), memo=order.code, can_pay=False)
         elif show_qr:
             result.update(status="Đang chờ trụ hiển thị mã VietQR", can_pay=False)
         elif result["can_pay"]:
@@ -608,6 +646,7 @@ def checkout(request):
         return redirect(f"{reverse('myapp:payment_order')}?station={station.pk}" if station
                         else reverse("myapp:payment_order"))
     data = {
+        "demo_mode": demo(),
         "stations": [{"logical": str(item.pk), "label": item.name} for item in stations],
         "selected": _selected_station(station, configured, now, request.GET.get("pay"))
         if station else None,
