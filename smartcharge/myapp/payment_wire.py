@@ -10,6 +10,11 @@ from .mqtt_ingestion import MESSAGE_ID
 
 PREFIX = "iot/charge_station/v1/payment"
 STATUSES = {"READY", "QR_DISPLAYED", "STARTED", "CHARGING", "DONE", "ABORTED", "ERROR"}
+REPORT_REASONS = {
+    "CHARGING": ("MQTT_RECONNECTED",),
+    "DONE": ("MQTT_RECONNECTED",),
+    "ABORTED": ("POWER_LOSS", "RESET", "LOCAL_FAULT"),
+}
 COMMON = ("protocol_version", "message_id", "device", "logical_device")
 FIELDS = {
     "station": ("assigned", "expires_at"),
@@ -28,6 +33,8 @@ def _fields(kind, payload):
     fields = (*COMMON, *FIELDS[kind])
     if kind == "ack" and payload.get("acked_type") == "station" and "firmware_version" in payload:
         fields += ("firmware_version",)
+    if kind in {"state", "sync"} and "reason" in payload:
+        fields += ("reason",)
     return fields
 
 
@@ -70,6 +77,7 @@ def verified(key, kind, data, routing, logical, now):
         status = data["status"]
         session = data["session_id"]
         if (not isinstance(status, str) or status not in STATUSES
+                or ("reason" in data and data["reason"] not in REPORT_REASONS.get(status, ()))
                 or not isinstance(session, str)
                 or (session != "" if status == "READY" else not SESSION.fullmatch(session))
                 or not isinstance(data["energy_wh"], str) or not ENERGY.fullmatch(data["energy_wh"])

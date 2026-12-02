@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+from decimal import Decimal
 import ssl
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -381,20 +382,27 @@ def _state(port, order, data, kind, now):
         elif status in {"ABORTED", "ERROR"}:
             order.command_ack = "FAILED"
             order.save(update_fields=["command_ack"])
+            if order.session_id and data.get("reason"):
+                order.session.status = "interrupted"
         elif not order.session_id:
             return False
         elif status in {"STARTED", "CHARGING"}:
             if order.session.status not in {"assigned", "charging"}:
                 return False
             order.session.status = "charging"
-            order.session.save(update_fields=["status", "updated_at"])
         elif status == "DONE":
             if order.session.status not in {"assigned", "charging"}:
                 return False
             order.session.status = "done"
-            order.session.save(update_fields=["status", "updated_at"])
             order.station_active = False
             order.save(update_fields=["station_active"])
+
+        if order.session_id:
+            session = order.session
+            session.energy_wh = max(session.energy_wh, Decimal(data["energy_wh"]))
+            if data.get("reason"):
+                session.last_report_reason = data["reason"]
+            session.save(update_fields=["status", "energy_wh", "last_report_reason", "updated_at"])
 
     state.update(status=status, session_id=data["session_id"],
                  seen=int(now.timestamp()), in_seq=data["seq"], energy_wh=data["energy_wh"])
@@ -448,9 +456,14 @@ def _apply(routing, kind, data, now):
     else:
         if not _state(port, order, data, kind, now):
             # The device may reboot after DONE was committed and before receiving the ACK.
-            if data["status"] != "DONE" or not PaymentOrder.objects.filter(
-                port=port, session_code=data["session_id"], session__status="done",
-            ).exists():
+            historical = PaymentOrder.objects.filter(
+                port=port, session_code=data["session_id"], station_active=False,
+            )
+            done = data["status"] == "DONE" and historical.filter(session__status="done").exists()
+            abandoned = data["status"] == "ABORTED" and historical.filter(
+                session__isnull=True, command_ack="FAILED",
+            ).exists()
+            if not (done or abandoned):
                 return
         MqttReceipt.objects.create(device_id=port.device_id, message_id=data["message_id"],
                                    digest=data["signature"], last_seen_at=now)
@@ -682,7 +695,13 @@ def _selected_station(station, configured, now, requested_session=None):
                           memo=order.code, demo=True)
         return result
     if order and order.session_id:
-        if order.session.status == "charging":
+        result.update(energy_wh=str(order.session.energy_wh), last_report_reason=order.session.last_report_reason)
+        if order.session.status == "interrupted":
+            reason = {"POWER_LOSS": "ESP bị mất nguồn", "RESET": "ESP đã khởi động lại"}.get(
+                order.session.last_report_reason, "ESP đã dừng sạc",
+            )
+            result["status"] = f"{reason}. Đã lưu {order.session.energy_wh} Wh."
+        elif order.session.status == "charging":
             result["status"] = "Đang sạc"
         elif (order.command_ack == "FAILED" or port.payment_state.get("status") in {"ABORTED", "ERROR"}
               or order.start_command.get("expires_at", 0) <= int(now.timestamp())):

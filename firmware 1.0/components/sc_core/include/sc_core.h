@@ -24,6 +24,7 @@ bool sc_serial_debug(void);
 cJSON *sc_parse_flat_json(const char *text, size_t max_length);
 esp_err_t sc_init(void);
 void sc_relay_off(void);
+bool sc_relay_is_on(void);
 bool sc_command_auth_ready(void);
 esp_err_t sc_commit_order_sequence(uint32_t sequence);
 bool sc_verify_hmac(const char *text, const char *hex);

@@ -234,6 +234,11 @@ void provisioning_start(void)
 
 void provisioning_wifi_disconnected(void)
 {
+    if (sc_relay_is_on()) {
+        // A paid local session owns the relay and must finish before starting setup.
+        esp_wifi_connect();
+        return;
+    }
     sc_relay_off();
     if(testing) {
         if(++test_failures<3) { esp_wifi_connect(); return; }

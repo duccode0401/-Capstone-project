@@ -225,6 +225,28 @@ class StationPaymentTests(TransactionTestCase):
         self.assertEqual(StationTransfer.objects.count(), 5)
         self.assertEqual(self.order().session.sepay_transaction_id, "4")
 
+    def test_signed_reconnect_and_power_loss_preserve_session_energy(self):
+        self.state("alias-1", 1)
+        self.click_pay()
+        order = self.order()
+        self.state("alias-1", 2, "QR_DISPLAYED", order.session_code)
+        self.assertEqual(self.transfer(order, 994).status_code, 200)
+
+        self.state("alias-1", 3, "CHARGING", order.session_code, kind="sync",
+                   energy_wh="0.321", reason="MQTT_RECONNECTED")
+        session = self.order().session
+        self.assertEqual(session.status, "charging")
+        self.assertEqual(str(session.energy_wh), "0.321")
+        self.assertEqual(session.last_report_reason, "MQTT_RECONNECTED")
+
+        self.state("alias-1", 4, "ABORTED", order.session_code, kind="sync",
+                   energy_wh="0.320", reason="POWER_LOSS")
+        session.refresh_from_db()
+        self.assertEqual(session.status, "interrupted")
+        self.assertEqual(str(session.energy_wh), "0.321")
+        self.assertEqual(session.last_report_reason, "POWER_LOSS")
+        self.assertContains(self.checkout("ESP_0001"), "ESP bị mất nguồn")
+
     def test_valid_transfer_while_offline_locks_order_for_reconciliation(self):
         self.state("alias-1", 1)
         self.click_pay()

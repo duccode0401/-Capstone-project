@@ -78,7 +78,7 @@ class ChargingStationAdmin(admin.ModelAdmin):
 
 @admin.register(ChargingSession)
 class ChargingSessionAdmin(admin.ModelAdmin):
-    list_display = ("id", "device_id_str", "port_no", "amount_vnd", "status", "created_at")
+    list_display = ("id", "device_id_str", "port_no", "amount_vnd", "status", "energy_wh", "last_report_reason", "created_at")
     list_filter = ("status", "device", "port_no")
     ordering = ("-created_at",)
 

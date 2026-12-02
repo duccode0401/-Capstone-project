@@ -87,6 +87,7 @@ class ChargingSession(models.Model):
         ("assigned", "Đã gán cổng"),
         ("charging", "Đang sạc"),
         ("done", "Hoàn tất"),
+        ("interrupted", "Gián đoạn"),
     ]
 
     device = models.ForeignKey(
@@ -101,6 +102,8 @@ class ChargingSession(models.Model):
     sepay_transaction_id = models.CharField(
         max_length=100, null=True, blank=True, unique=True
     )
+    energy_wh = models.DecimalField("Điện năng (Wh)", max_digits=12, decimal_places=3, default=0)
+    last_report_reason = models.CharField("Sự kiện ESP gần nhất", max_length=24, blank=True)
     mqtt_start_sent_at = models.DateTimeField(null=True, blank=True)
     mqtt_start_delivery_unknown = models.BooleanField(default=False)
 

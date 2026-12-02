@@ -48,6 +48,8 @@ cJSON *sc_parse_flat_json(const char *text,size_t max_length)
     return json;
 }
 
+bool sc_relay_is_on(void) { return gpio_get_level(GPIO_NUM_25) != 0; }
+
 void sc_relay_off(void)
 {
     gpio_set_level(GPIO_NUM_25,0);
