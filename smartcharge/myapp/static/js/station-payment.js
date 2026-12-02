@@ -1,5 +1,6 @@
 (() => {
   const picker = document.getElementById("station-picker");
+  const disclosure = picker.closest("details");
   const buttons = document.getElementById("station-buttons");
   const status = document.getElementById("station-status");
   const pay = document.getElementById("station-pay");
@@ -80,19 +81,31 @@
     }
   }
 
-  picker.addEventListener("submit", (event) => {
-    if (!event.submitter) return;
-    event.preventDefault();
-    selected = event.submitter.value;
+  function selectStation(logical) {
+    selected = logical;
     const url = new URL(location.href);
-    url.searchParams.set("station", selected);
+    if (selected) url.searchParams.set("station", selected);
+    else url.searchParams.delete("station");
     url.searchParams.delete("pay");
     history.replaceState(null, "", url);
     for (const button of buttons.children) {
-      const active = button === event.submitter;
+      const active = button.value === selected;
       button.classList.toggle("active", active);
       button.setAttribute("aria-pressed", String(active));
     }
+  }
+
+  disclosure.addEventListener("toggle", () => {
+    if (disclosure.open || selected === null) return;
+    selectStation(null);
+    clearPayment("Chọn một trụ để tiếp tục.");
+    refresh();
+  });
+
+  picker.addEventListener("submit", (event) => {
+    if (!event.submitter) return;
+    event.preventDefault();
+    selectStation(event.submitter.value);
     clearPayment("Đang chờ thiết bị.");
     refresh();
   });

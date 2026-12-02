@@ -23,22 +23,22 @@
           {% endfor %}
         </div>
       </form>
-    </details>
-    <section class="qr-card station-result" aria-label="Thanh toán">
-      <p id="station-status" role="status">{% if selected %}{{ selected.status }}{% elif stations %}Chọn một trụ để tiếp tục.{% else %}Chưa có trụ tích hợp sạc.{% endif %}</p>
-      <form method="post" id="station-pay" {% if not selected.can_pay %}hidden{% endif %}>
-        {% csrf_token %}
-        <input type="hidden" name="station" value="{{ selected.logical|default_if_none:'' }}">
-        <button type="submit" class="amount-btn">Thanh toán 10.000đ</button>
-      </form>
-      <div id="station-qr" {% if not selected.qr %}hidden{% endif %}>
-        <div class="qr-wrapper">
-          <img id="station-qr-image" class="qr-img" {% if selected.qr %}src="data:image/png;base64,{{ selected.qr }}"{% endif %} alt="{% if selected.demo %}Mã QR demo{% else %}VietQR thanh toán{% endif %}">
+      <section class="qr-card station-result" aria-label="Thanh toán">
+        <p id="station-status" role="status">{% if selected %}{{ selected.status }}{% elif stations %}Chọn một trụ để tiếp tục.{% else %}Chưa có trụ tích hợp sạc.{% endif %}</p>
+        <form method="post" id="station-pay" {% if not selected.can_pay %}hidden{% endif %}>
+          {% csrf_token %}
+          <input type="hidden" name="station" value="{{ selected.logical|default_if_none:'' }}">
+          <button type="submit" class="amount-btn">Thanh toán 10.000đ</button>
+        </form>
+        <div id="station-qr" {% if not selected.qr %}hidden{% endif %}>
+          <div class="qr-wrapper">
+            <img id="station-qr-image" class="qr-img" {% if selected.qr %}src="data:image/png;base64,{{ selected.qr }}"{% endif %} alt="{% if selected.demo %}Mã QR demo{% else %}VietQR thanh toán{% endif %}">
+          </div>
+          <p id="station-qr-caption" class="qr-hint">{% if selected.demo %}Mã thử nghiệm{% else %}Nội dung chuyển khoản{% endif %}</p>
+          <strong id="station-memo">{{ selected.memo|default_if_none:"" }}</strong>
         </div>
-        <p id="station-qr-caption" class="qr-hint">{% if selected.demo %}Mã thử nghiệm{% else %}Nội dung chuyển khoản{% endif %}</p>
-        <strong id="station-memo">{{ selected.memo|default_if_none:"" }}</strong>
-      </div>
-    </section>
+      </section>
+    </details>
   </main>
 </body>
 </html>
