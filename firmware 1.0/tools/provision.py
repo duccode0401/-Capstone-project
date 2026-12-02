@@ -34,7 +34,7 @@ def main():
     legacy = {"device": device, "mqtt_alias": mqtt_alias, "ssid": ssid,
               "password": password, "key_hex": key_hex}
     args.out.mkdir(parents=True, exist_ok=True)
-    secret = dict(legacy, broker="mqtts://broker.emqx.io:8883")
+    secret = dict(legacy, broker="mqtts://broker.hivemq.com:8883")
     (args.out / "device-secret.json").write_text(json.dumps(secret, indent=2), encoding="utf-8")
     with (args.out / "nvs.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)

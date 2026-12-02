@@ -29,7 +29,7 @@ MQTT_PUBLIC_TEST_DEVICE=SC_TEST_0123456789abcdef
 MQTT_PUBLIC_TEST_LOGICAL_DEVICE=ESP32_001
 ```
 
-Subscriber kết nối TLS ẩn danh đến `broker.emqx.io:8883`, nhận ba topic `telemetry`, `logs` và `heartbeat` dưới `iot/charge_station/test/<alias>/`. ACK phát trên `iot/charge_station/test/<alias>/ack`. Payload `device` phải trùng alias. Firmware legacy vẫn dùng được khi gửi telemetry và log lên topic của alias. Chế độ này dùng `db-public-test.sqlite3`. OTA và lệnh sạc cũ không chạy ở chế độ công cộng. VietQR và lệnh sạc HMAC dùng chung broker khi cấu hình `STATION_PAYMENT_MODE=live` như bên dưới.
+Subscriber kết nối TLS ẩn danh đến `broker.hivemq.com:8883`, nhận ba topic `telemetry`, `logs` và `heartbeat` dưới `iot/charge_station/test/<alias>/`. ACK phát trên `iot/charge_station/test/<alias>/ack`. Payload `device` phải trùng alias. Firmware legacy vẫn dùng được khi gửi telemetry và log lên topic của alias. Chế độ này dùng `db-public-test.sqlite3`. OTA và lệnh sạc cũ không chạy ở chế độ công cộng. VietQR và lệnh sạc HMAC dùng chung broker khi cấu hình `STATION_PAYMENT_MODE=live` như bên dưới.
 
 Firmware 2.1 trong `firmware 1.0/` giữ alias đã cấp và lưu trong NVS. Đặt cùng alias vào `MQTT_PUBLIC_TEST_DEVICE` và đặt `MQTT_PUBLIC_TEST_LOGICAL_DEVICE` đúng theo mã logic đã provision, ví dụ `ESP32_001`.
 
@@ -105,7 +105,7 @@ Bản ghi xử lý phục vụ Device Logs được giữ 7 ngày. Khóa chống
 | Web trống nhưng subscriber nhận bản tin | Kiểm tra cả hai cửa sổ dùng cùng thư mục, `.env` và chế độ. Chạy migration rồi đăng nhập bằng tài khoản có quyền xem telemetry và device log. |
 
 ```powershell
-Test-NetConnection broker.emqx.io -Port 8883
+Test-NetConnection broker.hivemq.com -Port 8883
 .\.venv\Scripts\python.exe manage.py check
 .\.venv\Scripts\python.exe manage.py makemigrations --check --dry-run
 .\.venv\Scripts\python.exe manage.py test
@@ -118,7 +118,7 @@ Xem [hướng dẫn OTA từ build đến phục hồi](WEB_OTA_GUIDE.md) để 
 1. Chạy `python manage.py migrate`. Migration 0015 thêm mục **Trụ sạc** trong Django Admin.
 2. Thiết bị có mã dạng `ESP_0001` tự xuất hiện trong **Thiết bị sạc** sau bản tin hợp lệ trên MQTT riêng. Với broker giám sát công cộng, sử dụng alias đã cấp và khai báo alias bổ sung trong `MQTT_PUBLIC_TEST_EXTRA_DEVICES`. Web chỉ nhận bản tin công cộng từ các alias đã cấu hình.
 3. Tạo **Trụ sạc** trong Admin, chọn mã MQTT từ thiết bị đã gửi bản tin (online hoặc offline), nhập tên tùy ý rồi lưu. Trụ sẽ hiện trên trang khách. Danh sách **Thiết bị sạc** dùng để tra cứu. Số cổng nội bộ luôn là 1 cho luồng thanh toán này.
-4. `STATION_PAYMENT_MODE=demo` đồng bộ gán trụ và tự gửi QR văn bản thử nghiệm đến LCD sau READY nếu đã có khóa HMAC. QR demo không chứa thông tin chuyển khoản và không kích hoạt sạc. Khi triển khai `live`, cấu hình `STATION_PAYMENT_ROUTES` từ mã logic sang ID định tuyến (ví dụ `{"ESP_0001":"ESP_0001"}`), khóa HMAC riêng `STATION_PAYMENT_KEY_ESP_0001` và MQTT qua TLS. Để trống `STATION_PAYMENT_MQTT_BROKER` trong chế độ công cộng để dùng chung `broker.emqx.io:8883`; web lấy định tuyến thanh toán từ alias trong `MQTT_PUBLIC_TEST_DEVICE` và `MQTT_PUBLIC_TEST_EXTRA_DEVICES`. Tiến trình subscriber và Web dùng cùng cấu hình và cơ sở dữ liệu. Firmware từ 2.1 trở lên cần triển khai [SC-PAYMENT-1](../MQTT_PAYMENT_PROTOCOL.md).
+4. `STATION_PAYMENT_MODE=demo` đồng bộ gán trụ và tự gửi QR văn bản thử nghiệm đến LCD sau READY nếu đã có khóa HMAC. QR demo không chứa thông tin chuyển khoản và không kích hoạt sạc. Khi triển khai `live`, cấu hình `STATION_PAYMENT_ROUTES` từ mã logic sang ID định tuyến (ví dụ `{"ESP_0001":"ESP_0001"}`), khóa HMAC riêng `STATION_PAYMENT_KEY_ESP_0001` và MQTT qua TLS. Để trống `STATION_PAYMENT_MQTT_BROKER` trong chế độ công cộng để dùng chung `broker.hivemq.com:8883`; web lấy định tuyến thanh toán từ alias trong `MQTT_PUBLIC_TEST_DEVICE` và `MQTT_PUBLIC_TEST_EXTRA_DEVICES`. Tiến trình subscriber và Web dùng cùng cấu hình và cơ sở dữ liệu. Firmware từ 2.1 trở lên cần triển khai [SC-PAYMENT-1](../MQTT_PAYMENT_PROTOCOL.md).
 5. Cấu hình `SEPAY_ACCOUNT_NUMBER` và `STATION_PAYMENT_BANK_BIN`. Nếu đã có `SEPAY_API_TOKEN`, worker đọc giao dịch từ SePay API v1. Nếu dùng webhook, đặt `SEPAY_WEBHOOK_API_KEY` và cấu hình API Key cùng JSON cho đường dẫn HTTPS `/api/sepay/webhook/`. Kiểm tra giao dịch đến có `content` chứa nguyên mã VietQR và `transactionDate` theo giờ Việt Nam.
 6. Worker tự tạo QR cho thiết bị đã gán trụ, đang online, báo firmware từ 2.1 trở lên, đã gửi ACK gán trụ và gửi READY có chữ ký. Sau khi LCD báo đã hiển thị, khách nhấn **Thanh toán 10.000đ** để xem cùng mã trên web. Khi ESP báo DONE rồi READY, worker mở đơn mới. Khi nhận đúng tiền và đúng mã, worker gửi START đến đúng thiết bị. Kiểm tra **Station transfers** trong Admin để đối soát giao dịch lệch số tiền, đến muộn hoặc cần xử lý thủ công.
 7. Cài phụ thuộc kiểm thử bằng `python -m pip install -r requirements-dev.txt`, sau đó chạy `python manage.py test myapp`. Bộ kiểm thử giải mã QR bằng ZXing và so sánh với dữ liệu MQTT.

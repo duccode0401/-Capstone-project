@@ -13,7 +13,7 @@ from .device_identity import DEVICE_ID_PATTERN, public_device_routes
 
 
 PUBLIC_BROKER_HOSTS = ("broker.emqx.io", "broker.hivemq.com")
-PUBLIC_TEST_BROKER = "broker.emqx.io"
+PUBLIC_TEST_BROKER = "broker.hivemq.com"
 PUBLIC_TEST_PORT = 8883
 
 
@@ -51,8 +51,8 @@ def mqtt_connection(*, subscribe_only=False):
 
     if settings.MQTT_PUBLIC_TEST_MODE:
         public_device_routes()
-        if host.lower().rstrip(".") != PUBLIC_TEST_BROKER or settings.MQTT_PORT != PUBLIC_TEST_PORT:
-            raise ValidationError("Public Test Mode requires broker.emqx.io:8883 with TLS verification.")
+        if host.lower().rstrip(".") not in PUBLIC_BROKER_HOSTS or settings.MQTT_PORT != PUBLIC_TEST_PORT:
+            raise ValidationError("Public MQTT requires HiveMQ or EMQX on port 8883 with TLS verification.")
         return {
             "hostname": host,
             "port": settings.MQTT_PORT,

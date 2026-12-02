@@ -4,7 +4,7 @@ Protocol revision **SC-PAYMENT-1** uses the existing JSON envelope `protocol_ver
 
 ## Transport and identity
 
-Namespace `iot/charge_station/v1/payment/{routing_id}/{kind}`. Each station has one logical device ID such as `ESP32_001`, one unique routing ID (the MQTT alias or logical ID), one independently provisioned 32-byte secret and port 1. Device and Web verify topic, routing ID and logical ID against their configured binding. Secrets are 64 hexadecimal characters in Web configuration and decoded to raw bytes for HMAC. Use TLS with server certificate validation. In public mode, monitoring and payment use `broker.emqx.io:8883`. The firmware sends its exact provisioned `SC_TEST_…` alias as the routing ID and the device code provisioned in NVS as the logical ID. On the public broker other clients can see payloads and interrupt delivery. The private HMAC key authenticates commands and device state. On a private broker, restrict the device's topics with ACLs.
+Namespace `iot/charge_station/v1/payment/{routing_id}/{kind}`. Each station has one logical device ID such as `ESP32_001`, one unique routing ID (the MQTT alias or logical ID), one independently provisioned 32-byte secret and port 1. Device and Web verify topic, routing ID and logical ID against their configured binding. Secrets are 64 hexadecimal characters in Web configuration and decoded to raw bytes for HMAC. Use TLS with server certificate validation. In public mode, monitoring and payment use `broker.hivemq.com:8883`. The firmware sends its exact provisioned `SC_TEST_…` alias as the routing ID and the device code provisioned in NVS as the logical ID. On the public broker other clients can see payloads and interrupt delivery. The private HMAC key authenticates commands and device state. On a private broker, restrict the device's topics with ACLs.
 
 Use QoS 1 and `retain=false` for all payment messages. Keep telemetry, heartbeat, logs and their ACK topics unchanged. The payment ACK is a signed application response. MQTT PUBACK records broker delivery only.
 
@@ -16,6 +16,7 @@ Every message has these fields in canonical order: `protocol_version`, `message_
 |---|---|---|
 | `station` | Web → ESP32 | `assigned`, `expires_at` |
 | `qr` | Web → ESP32 | `session_id`, `amount_vnd`, `payment_content`, `qr_payload`, `expires_at`, `seq` |
+| `cancel` | Web → ESP32 | `session_id`, `expires_at`, `seq` |
 | `start` | Web → ESP32 | `session_id`, `amount_vnd`, `port`, `expires_at`, `seq` |
 | `state` | ESP32 → Web | `session_id`, `status`, `energy_wh`, `expires_at`, `seq` |
 | `sync` | ESP32 → Web | Same fields as `state` |
@@ -33,7 +34,7 @@ Sign ASCII bytes consisting of `SC-PAYMENT-1`, the lower-case kind, the envelope
 
 ## Delivery and state
 
-- Maintain durable monotonic counters per routing ID and direction. Web shares one counter across QR and START. ESP32 shares one counter across STATE and SYNC. Persist the accepted counter and deduplication outcome across reboot. Validate sequence after checking whether the exact previously accepted ID is a retry. Reject conflicting payloads or stale sequences. Recover a lost counter through controlled reprovisioning.
+- Maintain durable monotonic counters per routing ID and direction. Web shares one counter across QR, START and CANCEL. ESP32 shares one counter across STATE and SYNC. Persist the accepted counter and deduplication outcome across reboot. Validate sequence after checking whether the exact previously accepted ID is a retry. Reject conflicting payloads or stale sequences. Recover a lost counter through controlled reprovisioning.
 - Retry a packet with its original ID, sequence, expiry and signed fields. A newly generated message for a distinct event uses a new ID and sequence. ACK identifies the exact packet via `acked_message_id` and `acked_type`, and its `status` is `SUCCESS` or `FAILED`. On repeated accepted packets return the same application result without repeating side effects. An untrusted or conflicting message can be dropped without ACK. An ACK must never trigger relay activation.
 - STATE statuses are READY, QR_DISPLAYED, STARTED, CHARGING, DONE, ABORTED and ERROR. READY asserts station idle, safe and ready, without a live charging session. Refresh READY or the current signed state before Web's station freshness interval lapses. QR_DISPLAYED is tied to the current unpaid session. Clear expired QR and send READY when safe. STARTED/CHARGING assert actual hardware state, not acceptance of a command. DONE closes the matching session. A subsequent signed READY is required to issue another QR. After ESP reports QR_DISPLAYED for the matching session, the web can display the same payload on customer request and authorize START on a matching transfer. ABORTED/ERROR preserve the paid session for reconciliation in Web.
 - ESP32 sends SYNC with a fresh ID and sequence after reconnect or reboot. Use the real current state and the persisted session ID where applicable. A device without an active charging session can send READY, or QR_DISPLAYED with the pending QR's session ID. Web retains its current unpaid QR order and can replay the same signed QR after SYNC. After reboot preserve the command outcome and restore or re-render a still-valid QR without generating a new payment order. A paid session whose physical state is unclear remains blocked for reconciliation.
@@ -42,6 +43,8 @@ Sign ASCII bytes consisting of `SC-PAYMENT-1`, the lower-case kind, the envelope
 During an already-authorized charge, MQTT or Wi-Fi loss alone does not stop local energy measurement or release the session. Sensor, timeout and storage faults still turn the relay off. Firmware checkpoints Wh in NVS at most once every two seconds while energy advances. On reset or power loss the relay stays off, firmware restores the last checkpoint and publishes the interrupted session after reconnect. The last unsaved interval can be lost on sudden power failure.
 
 Reports may append `reason` to STATE/SYNC canonical fields. A session continuing or completing after a link interruption sends `MQTT_RECONNECTED`. An aborted session sends `POWER_LOSS`, `RESET`, or `LOCAL_FAULT`. Web records the greatest signed Wh it has received for the session and keeps a paid interrupted order available for review.
+
+An admin cancellation remains pending until ESP receives a signed CANCEL for the open session. ESP stops the relay, saves Wh and reports `CANCELLED`. Web releases the station after that report and keeps the SePay receipt and cancelled session for reconciliation. An offline ESP receives the command after reconnecting.
 
 ## Shared vectors
 

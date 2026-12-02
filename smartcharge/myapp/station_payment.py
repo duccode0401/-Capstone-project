@@ -30,7 +30,7 @@ from .device_identity import device_is_online, public_device_routes
 from .models import (
     ChargerPort, ChargingSession, ChargingStation, MqttReceipt, PaymentOrder, StationTransfer,
 )
-from .mqtt_config import PUBLIC_BROKER_HOSTS, PUBLIC_TEST_BROKER, PUBLIC_TEST_PORT
+from .mqtt_config import PUBLIC_BROKER_HOSTS, PUBLIC_TEST_PORT
 
 AMOUNT = 10000
 STATION_ID = re.compile(r"(?:ESP32_[0-9]{3}|ESP_[0-9]{4})")
@@ -92,7 +92,7 @@ def station_mqtt_enabled():
     host, port, username, password, _ = _broker_settings()
     host = host.strip().lower().rstrip(".")
     if uses_shared_public_broker():
-        transport_ok = host == PUBLIC_TEST_BROKER and port == PUBLIC_TEST_PORT
+        transport_ok = host in PUBLIC_BROKER_HOSTS and port == PUBLIC_TEST_PORT
     else:
         transport_ok = (bool(re.fullmatch(r"[a-z0-9.-]+", host)) and 1 <= port <= 65535
                         and bool(username.strip() and password)
@@ -283,10 +283,48 @@ def prepare_order(port_id, now):
 
 
 @transaction.atomic
+def request_session_cancel(session_id):
+    port_id = PaymentOrder.objects.filter(session_id=session_id, station_active=True).values_list("port_id", flat=True).first()
+    if port_id is None:
+        return False
+    port = ChargerPort.objects.select_for_update().get(pk=port_id)
+    order = _active(port)
+    if order is None or order.session_id != session_id:
+        return False
+    if not order.cancel_command:
+        order.cancel_command = {"requested": True}
+        order.save(update_fields=["cancel_command"])
+    return True
+
+
+def _publish_cancel(client, port, order, now):
+    routing = port.device.device_id
+    logical = routes().get(routing)
+    key = device_key(logical)
+    if not key:
+        return
+    data = order.cancel_command
+    if data.get("expires_at", 0) <= int(now.timestamp()):
+        state = port.payment_state
+        state["out_seq"] = state.get("out_seq", 0) + 1
+        data = wire.signed(key, "cancel", routing, logical, session_id=order.session_code,
+                           expires_at=int(now.timestamp()) + 60, seq=state["out_seq"])
+        order.cancel_command = data
+        order.save(update_fields=["cancel_command"])
+        port.save(update_fields=["payment_state"])
+    client.publish(f"{wire.PREFIX}/{routing}/cancel", json.dumps(data), qos=1, retain=False)
+
+
+@transaction.atomic
 def _publish_pending(client, port_id, now):
     port = ports().select_for_update().select_related("device").get(pk=port_id)
     order = _active(port)
-    if order is None or order.command_ack or not device_is_online(port.device, now):
+    if order is None or not device_is_online(port.device, now):
+        return
+    if order.cancel_command:
+        _publish_cancel(client, port, order, now)
+        return
+    if order.command_ack:
         return
     kind = "start" if order.session_id else "qr"
     data = order.start_command if order.session_id else order.qr_command
@@ -379,6 +417,12 @@ def _state(port, order, data, kind, now):
         if status == "QR_DISPLAYED":
             if order.session_id or order.expires_at <= now:
                 return False
+        elif status == "CANCELLED":
+            if not order.session_id or not order.cancel_command:
+                return False
+            order.session.status = "cancelled"
+            order.station_active = False
+            order.save(update_fields=["station_active"])
         elif status in {"ABORTED", "ERROR"}:
             order.command_ack = "FAILED"
             order.save(update_fields=["command_ack"])
@@ -391,7 +435,7 @@ def _state(port, order, data, kind, now):
                 return False
             order.session.status = "charging"
         elif status == "DONE":
-            if order.session.status not in {"assigned", "charging"}:
+            if order.session.status not in {"assigned", "charging", "interrupted"}:
                 return False
             order.session.status = "done"
             order.station_active = False
@@ -463,7 +507,8 @@ def _apply(routing, kind, data, now):
             abandoned = data["status"] == "ABORTED" and historical.filter(
                 session__isnull=True, command_ack="FAILED",
             ).exists()
-            if not (done or abandoned):
+            cancelled = data["status"] == "CANCELLED" and historical.filter(session__status="cancelled").exists()
+            if not (done or abandoned or cancelled):
                 return
         MqttReceipt.objects.create(device_id=port.device_id, message_id=data["message_id"],
                                    digest=data["signature"], last_seen_at=now)
@@ -696,7 +741,9 @@ def _selected_station(station, configured, now, requested_session=None):
         return result
     if order and order.session_id:
         result.update(energy_wh=str(order.session.energy_wh), last_report_reason=order.session.last_report_reason)
-        if order.session.status == "interrupted":
+        if order.cancel_command:
+            result["status"] = "Đang chờ ESP xác nhận hủy phiên"
+        elif order.session.status == "interrupted":
             reason = {"POWER_LOSS": "ESP bị mất nguồn", "RESET": "ESP đã khởi động lại"}.get(
                 order.session.last_report_reason, "ESP đã dừng sạc",
             )

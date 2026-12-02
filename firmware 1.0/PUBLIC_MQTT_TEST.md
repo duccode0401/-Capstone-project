@@ -1,6 +1,6 @@
 # Public MQTT bench mode
 
-Firmware kết nối cố định `broker.emqx.io:8883` qua TLS có xác minh CA. Không dùng IP laptop, mDNS, UDP discovery, CA tự tạo, username hoặc password MQTT.
+Firmware kết nối cố định `broker.hivemq.com:8883` qua TLS có xác minh CA. Không dùng IP laptop, mDNS, UDP discovery, CA tự tạo, username hoặc password MQTT.
 
 Broker công cộng có thể bị quan sát hoặc gián đoạn. Alias được lưu trong NVS
 và dùng làm định tuyến. Heartbeat, telemetry, log và ACK giám sát dùng

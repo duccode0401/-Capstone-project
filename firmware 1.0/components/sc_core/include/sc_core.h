@@ -9,7 +9,7 @@
 
 #define SC_BASE "iot/charge_station/v1/"
 #define SC_PUBLIC_PREFIX "iot/charge_station/test/"
-#define SC_MQTT_BROKER "mqtts://broker.emqx.io:8883"
+#define SC_MQTT_BROKER "mqtts://broker.hivemq.com:8883"
 #define SC_MESSAGE_MAX 1536
 typedef struct {
     char device[32], mqtt_alias[25], ssid[33], password[65];

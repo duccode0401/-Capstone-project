@@ -34,7 +34,7 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((output / "nvs.bin").stat().st_size, 0x4000)
             secret = json.loads((output / "device-secret.json").read_text())
-            self.assertEqual(secret["broker"], "mqtts://broker.emqx.io:8883")
+            self.assertEqual(secret["broker"], "mqtts://broker.hivemq.com:8883")
             self.assertRegex(secret["mqtt_alias"], r"^SC_TEST_[a-f0-9]{16}$")
             self.assertEqual(len(bytes.fromhex(secret["key_hex"])), 32)
             self.assertNotIn("setup_password", secret)

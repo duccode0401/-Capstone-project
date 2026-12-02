@@ -1,6 +1,6 @@
 # Build và nạp firmware SmartCharge 2.1
 
-Firmware dùng ESP-IDF 5.5.1, ESP32-WROOM-32 và flash 4 MB. OTA/Recovery đã bị loại bỏ. Broker cố định là `mqtts://broker.emqx.io:8883`, TLS luôn xác minh bằng certificate bundle của ESP-IDF.
+Firmware dùng ESP-IDF 5.5.1, ESP32-WROOM-32 và flash 4 MB. OTA/Recovery đã bị loại bỏ. Broker cố định là `mqtts://broker.hivemq.com:8883`, TLS luôn xác minh bằng certificate bundle của ESP-IDF.
 
 ## Build và kiểm thử
 
@@ -50,7 +50,7 @@ Tool in một dòng không nhạy cảm `MQTT_PUBLIC_TEST_DEVICE=SC_TEST_<16-hex
 MQTT_PUBLIC_TEST_MODE=true
 MQTT_PUBLIC_TEST_DEVICE=SC_TEST_0123456789abcdef
 MQTT_PUBLIC_TEST_LOGICAL_DEVICE=ESP32_001
-MQTT_BROKER=broker.emqx.io
+MQTT_BROKER=broker.hivemq.com
 MQTT_PORT=8883
 ```
 
@@ -96,7 +96,7 @@ Payload dùng `device=<alias>` để định tuyến và `logical_device=ESP32_0
 
 ## VietQR trên broker công cộng
 
-Django và ESP cùng dùng `broker.emqx.io:8883`. Trong Web, đặt
+Django và ESP cùng dùng `broker.hivemq.com:8883`. Trong Web, đặt
 `STATION_PAYMENT_MODE=live`, để trống `STATION_PAYMENT_MQTT_BROKER`, đặt alias
 và mã logic theo thiết bị đã provision rồi nhập cùng khóa `key_hex` dưới
 `STATION_PAYMENT_KEY_<mã logic>`. Cấu hình SePay và gán trụ cho bản ghi có alias

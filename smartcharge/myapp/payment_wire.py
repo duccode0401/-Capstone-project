@@ -9,7 +9,7 @@ from .device_identity import version_parts
 from .mqtt_ingestion import MESSAGE_ID
 
 PREFIX = "iot/charge_station/v1/payment"
-STATUSES = {"READY", "QR_DISPLAYED", "STARTED", "CHARGING", "DONE", "ABORTED", "ERROR"}
+STATUSES = {"READY", "QR_DISPLAYED", "STARTED", "CHARGING", "DONE", "ABORTED", "ERROR", "CANCELLED"}
 REPORT_REASONS = {
     "CHARGING": ("MQTT_RECONNECTED",),
     "DONE": ("MQTT_RECONNECTED",),
@@ -19,6 +19,7 @@ COMMON = ("protocol_version", "message_id", "device", "logical_device")
 FIELDS = {
     "station": ("assigned", "expires_at"),
     "qr": ("session_id", "amount_vnd", "payment_content", "qr_payload", "expires_at", "seq"),
+    "cancel": ("session_id", "expires_at", "seq"),
     "start": ("session_id", "amount_vnd", "port", "expires_at", "seq"),
     "state": ("session_id", "status", "energy_wh", "expires_at", "seq"),
     "sync": ("session_id", "status", "energy_wh", "expires_at", "seq"),

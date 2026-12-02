@@ -88,6 +88,7 @@ class ChargingSession(models.Model):
         ("charging", "Đang sạc"),
         ("done", "Hoàn tất"),
         ("interrupted", "Gián đoạn"),
+        ("cancelled", "Đã hủy"),
     ]
 
     device = models.ForeignKey(
@@ -146,6 +147,7 @@ class PaymentOrder(models.Model):
     station_active = models.BooleanField(default=False)
     qr_command = models.JSONField(default=dict, blank=True, editable=False)
     start_command = models.JSONField(default=dict, blank=True, editable=False)
+    cancel_command = models.JSONField(default=dict, blank=True, editable=False)
     command_ack = models.CharField(max_length=8, blank=True, editable=False)
     port = models.ForeignKey(ChargerPort, on_delete=models.PROTECT)
     amount_vnd = models.PositiveIntegerField()

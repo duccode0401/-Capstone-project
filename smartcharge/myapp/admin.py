@@ -1,5 +1,7 @@
 from django import forms
-from django.contrib import admin
+from django.contrib import admin, messages
+
+from .station_payment import request_session_cancel
 from django.db.models import Q
 from django.utils import timezone
 
@@ -81,6 +83,27 @@ class ChargingSessionAdmin(admin.ModelAdmin):
     list_display = ("id", "device_id_str", "port_no", "amount_vnd", "status", "energy_wh", "last_report_reason", "created_at")
     list_filter = ("status", "device", "port_no")
     ordering = ("-created_at",)
+
+    actions = ("cancel_esp_sessions",)
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is not None and hasattr(obj, "paymentorder"):
+            return False
+        return super().has_delete_permission(request, obj)
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        actions.pop("delete_selected", None)
+        return actions
+
+    @admin.action(description="Hủy phiên trên ESP và giải phóng trụ", permissions=["delete"])
+    def cancel_esp_sessions(self, request, queryset):
+        count = sum(request_session_cancel(session_id) for session_id in queryset.values_list("pk", flat=True))
+        if count:
+            self.message_user(request, f"Đã gửi yêu cầu hủy {count} phiên. Web chờ xác nhận từ ESP.")
+        else:
+            self.message_user(request, "Không có phiên đang giữ trụ để hủy.", level=messages.WARNING)
+
 
 
 

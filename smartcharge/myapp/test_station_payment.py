@@ -20,7 +20,7 @@ from mqtt_subscriber import _connection_subscriptions, mark_session_done, on_mes
 
 from . import payment_wire as wire
 from .models import ChargerDevice, ChargerPort, ChargingStation, PaymentOrder, StationTransfer
-from .station_payment import VIETNAM, poll_transfers, prepare_order, publish_station_bindings, pump, uses_shared_public_broker
+from .station_payment import VIETNAM, poll_transfers, prepare_order, publish_station_bindings, pump, request_session_cancel, uses_shared_public_broker
 
 KEY = "01" * 32
 KEYS = {"ESP_0001": KEY, "ESP32_002": "02" * 32}
@@ -225,6 +225,41 @@ class StationPaymentTests(TransactionTestCase):
         self.assertEqual(StationTransfer.objects.count(), 5)
         self.assertEqual(self.order().session.sepay_transaction_id, "4")
 
+    def test_admin_cancel_waits_for_matching_device_confirmation(self):
+        self.state("alias-1", 1)
+        self.click_pay()
+        order = self.order()
+        self.state("alias-1", 2, "QR_DISPLAYED", order.session_code)
+        self.assertEqual(self.transfer(order, 995).status_code, 200)
+        self.state("alias-1", 3, "CHARGING", order.session_code, energy_wh="0.214")
+        session = self.order().session
+        ChargerDevice.objects.filter(device_id="alias-1").update(
+            last_heartbeat_at=timezone.now() - timedelta(days=1),
+        )
+        self.assertTrue(request_session_cancel(session.pk))
+        self.mqtt.reset_mock()
+        pump(self.mqtt)
+        self.mqtt.publish.assert_not_called()
+        self.assertTrue(self.order().station_active)
+
+        ChargerDevice.objects.filter(device_id="alias-1").update(last_heartbeat_at=timezone.now())
+        pump(self.mqtt)
+        topic, payload = self.mqtt.publish.call_args.args
+        self.assertEqual(topic, f"{wire.PREFIX}/alias-1/cancel")
+        cancel = json.loads(payload)
+        self.assertEqual(cancel["session_id"], order.session_code)
+        self.assertEqual(cancel["signature"], wire.signature(bytes.fromhex(KEY), "cancel", cancel))
+
+        self.state("alias-1", 4, "CANCELLED", "00000000")
+        self.assertTrue(self.order().station_active)
+        self.state("alias-1", 5, "CANCELLED", order.session_code, energy_wh="0.250")
+        session.refresh_from_db()
+        order.refresh_from_db()
+        self.assertEqual(session.status, "cancelled")
+        self.assertEqual(str(session.energy_wh), "0.250")
+        self.assertFalse(order.station_active)
+        self.assertTrue(StationTransfer.objects.filter(order=order, result="ACCEPTED").exists())
+
     def test_signed_reconnect_and_power_loss_preserve_session_energy(self):
         self.state("alias-1", 1)
         self.click_pay()
@@ -370,7 +405,7 @@ class StationPaymentTests(TransactionTestCase):
 
     @override_settings(
         MQTT_PUBLIC_TEST_MODE=True, MQTT_PUBLIC_TEST_DEVICE="SC_TEST_0123456789abcdef",
-        MQTT_PUBLIC_TEST_LOGICAL_DEVICE="ESP_0001", MQTT_BROKER="broker.emqx.io",
+        MQTT_PUBLIC_TEST_LOGICAL_DEVICE="ESP_0001", MQTT_BROKER="broker.hivemq.com",
         STATION_PAYMENT_MQTT_BROKER="private-payment.example",
         STATION_PAYMENT_MQTT_USERNAME="payment-backend",
         STATION_PAYMENT_MQTT_PASSWORD="mock-password",
@@ -387,7 +422,7 @@ class StationPaymentTests(TransactionTestCase):
         self.assertTrue(self.order().qr_command)
 
     @override_settings(
-        MQTT_PUBLIC_TEST_MODE=True, MQTT_BROKER="broker.emqx.io", MQTT_PORT=8883,
+        MQTT_PUBLIC_TEST_MODE=True, MQTT_BROKER="broker.hivemq.com", MQTT_PORT=8883,
         MQTT_PUBLIC_TEST_DEVICE="SC_TEST_0123456789abcdef", MQTT_PUBLIC_TEST_LOGICAL_DEVICE="ESP_0001",
         MQTT_PUBLIC_TEST_EXTRA_DEVICES="{}", STATION_PAYMENT_MQTT_BROKER="",
     )
@@ -400,7 +435,7 @@ class StationPaymentTests(TransactionTestCase):
         station.device = device
         station.save()
         config = mqtt_connection()
-        self.assertEqual((config["hostname"], config["port"], config["username"]), ("broker.emqx.io", 8883, ""))
+        self.assertEqual((config["hostname"], config["port"], config["username"]), ("broker.hivemq.com", 8883, ""))
         self.assertIn((f"{wire.PREFIX}/{routing}/state", 1), subscriptions())
         connected_topics = dict(_connection_subscriptions())
         self.assertIn(f"iot/charge_station/test/{routing}/heartbeat", connected_topics)

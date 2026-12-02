@@ -38,7 +38,7 @@
 #define CHECKPOINT_INTERVAL_US 2000000
 #define MAX_CHARGE_US (15LL * 60 * 1000000)
 
-typedef enum { IDLE, QR, CHARGING, DONE, ABORTED } phase_t;
+typedef enum { IDLE, QR, CHARGING, DONE, ABORTED, CANCELLED } phase_t;
 typedef enum { NO_STOP_REASON, POWER_LOSS, RESET, LOCAL_FAULT } stop_reason_t;
 
 typedef struct {
@@ -122,7 +122,7 @@ void station_payment_init(void)
     esp_err_t result = nvs_get_blob(nvs, "journal", &journal, &size);
     if (result != ESP_ERR_NVS_NOT_FOUND &&
         (result != ESP_OK || (size != sizeof(journal) && size != offsetof(journal_t, checkpoint_wh))
-         || journal.phase > ABORTED || journal.stop_reason > LOCAL_FAULT
+         || journal.phase > CANCELLED || journal.stop_reason > LOCAL_FAULT
          || !isfinite(journal.checkpoint_wh) || journal.checkpoint_wh < 0)) {
         ESP_LOGE(TAG, "Payment journal unavailable");
         return;
@@ -137,7 +137,7 @@ void station_payment_init(void)
         journal.stop_reason = reset == ESP_RST_POWERON || reset == ESP_RST_BROWNOUT ? POWER_LOSS : RESET;
         persist();
     }
-    if (journal.phase == DONE || journal.phase == ABORTED) {
+    if (journal.phase == DONE || journal.phase == ABORTED || journal.phase == CANCELLED) {
         display_show_done();
         display_update_energy(energy_wh, TARGET_WH);
     }
@@ -285,10 +285,12 @@ static void finish(phase_t phase)
     sc_log("INFO", "RELAY_OFF", "Charging relay OFF");
     if (phase == DONE) {
         sc_log("INFO", "CHARGE_COMPLETED", "Relay OFF, charging completed");
+    } else if (phase == CANCELLED) {
+        sc_log("INFO", "CHARGING_STOPPED", "Session cancelled by web; relay OFF");
     } else {
         sc_log("WARN", "CHARGING_STOPPED", "Session interrupted; relay OFF");
     }
-    ESP_LOGI(TAG, "%s session %s; relay off", phase == DONE ? "Finished" : "Aborted", journal.session);
+    ESP_LOGI(TAG, "%s session %s; relay off", phase == DONE ? "Finished" : phase == CANCELLED ? "Cancelled" : "Aborted", journal.session);
     journal.phase = phase;
     journal.stop_reason = phase == ABORTED ? LOCAL_FAULT : NO_STOP_REASON;
     persist();
@@ -330,6 +332,7 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
     const char *kind = packet->kind;
     bool qr = !strcmp(kind, "qr");
     bool start = !strcmp(kind, "start");
+    bool cancel = !strcmp(kind, "cancel");
     bool binding = !strcmp(kind, "station");
     int expected = qr ? 11 : start ? 10 : binding ? 7 : 8;
     cJSON *obj = cJSON_ParseWithOpts(packet->json, NULL, true);
@@ -376,7 +379,11 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
             written = snprintf(fields, space, "\n%s\n%d\n1\n%lld\n%lld",
                                session, AMOUNT, (long long)expires, (long long)command_seq);
         }
-    } else if (!binding && !qr && !start && valid_message_id(reference) && acked_type && status) {
+    } else if (cancel && expires > now && expires <= now + 60 && command_seq > 0 &&
+               session && strlen(session) == 8 && strspn(session, "0123456789ABCDEF") == 8) {
+        written = snprintf(fields, space, "\n%s\n%lld\n%lld",
+                           session, (long long)expires, (long long)command_seq);
+    } else if (!binding && !qr && !start && !cancel && valid_message_id(reference) && acked_type && status) {
         written = snprintf(fields, space, "\n%s\n%s\n%s", reference, acked_type, status);
     }
 
@@ -403,8 +410,25 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
         if (expires == last_binding && assigned == (binding_flag == 1)) {
             send_ack(client, "station", id, true);
         }
+    } else if (cancel) {
+        bool same_session = !strcmp(session, journal.session);
+        if (command_seq > journal.web_seq && (same_session || journal.phase == IDLE)) {
+            journal.web_seq = command_seq;
+            strcpy(journal.message_id, id);
+            strcpy(journal.signature, signature);
+            strcpy(journal.session, session);
+            if (journal.phase == DONE) {
+                persist();
+                reset_report();
+            } else {
+                finish(CANCELLED);
+            }
+        } else if (same_session && journal.phase == CANCELLED && command_seq == journal.web_seq
+                   && !strcmp(id, journal.message_id) && same_hex(signature, journal.signature)) {
+            reset_report();
+        }
     } else if (!qr && !start) {
-        if ((journal.phase == DONE || journal.phase == ABORTED) && report_kind &&
+        if ((journal.phase == DONE || journal.phase == ABORTED || journal.phase == CANCELLED) && report_kind &&
             !strcmp(status, "SUCCESS") && !strcmp(reference, report_id) &&
             !strcmp(acked_type, report_kind)) {
             clear_session();
@@ -465,9 +489,9 @@ static void process_packet(esp_mqtt_client_handle_t client, const packet_t *pack
 
 static void publish_state(esp_mqtt_client_handle_t client, int64_t now, bool sync)
 {
-    bool terminal = journal.phase == DONE || journal.phase == ABORTED;
+    bool terminal = journal.phase == DONE || journal.phase == ABORTED || journal.phase == CANCELLED;
     if (!terminal || !report_json[0] || report_expiry <= now + 5) {
-        const char *states[] = {"READY", "QR_DISPLAYED", "CHARGING", "DONE", "ABORTED"};
+        const char *states[] = {"READY", "QR_DISPLAYED", "CHARGING", "DONE", "ABORTED", "CANCELLED"};
         const char *status = states[journal.phase];
         const char *reasons[] = {"", "POWER_LOSS", "RESET", "LOCAL_FAULT"};
         bool restored_link = journal.network_interrupted && (journal.phase == CHARGING || journal.phase == DONE);
@@ -628,7 +652,7 @@ void station_payment_tick(esp_mqtt_client_handle_t client, const power_meter_t *
     if (!restored && connected && assigned && journal.phase == QR) {
         restored = display_show_vietqr(journal.payload);
     }
-    bool reportable = journal.phase == DONE || journal.phase == ABORTED ||
+    bool reportable = journal.phase == DONE || journal.phase == ABORTED || journal.phase == CANCELLED ||
         (meter_ok && (journal.phase == CHARGING || (assigned && (journal.phase != QR || restored))));
     if (connected && reportable && us >= next_report_us) {
         publish_state(client, now, sync_pending);
@@ -642,7 +666,7 @@ void station_payment_mqtt_event(esp_mqtt_event_handle_t event)
     if (event->event_id == MQTT_EVENT_CONNECTED) {
         if (inbox && sc_command_auth_ready()) {
             xQueueReset(inbox);
-            const char *kinds[] = {"station", "qr", "start", "ack"};
+            const char *kinds[] = {"station", "qr", "start", "cancel", "ack"};
             for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
                 char topic[96];
                 payment_topic(topic, kinds[i]);
@@ -656,7 +680,7 @@ void station_payment_mqtt_event(esp_mqtt_event_handle_t event)
                event->current_data_offset == 0 && event->data_len == event->total_data_len &&
                event->data_len > 0 && (size_t)event->data_len < sizeof(((packet_t *)0)->json) &&
                !memchr(event->data, 0, event->data_len)) {
-        const char *kinds[] = {"station", "qr", "start", "ack"};
+        const char *kinds[] = {"station", "qr", "start", "cancel", "ack"};
         if (!event->topic) {
             return;
         }

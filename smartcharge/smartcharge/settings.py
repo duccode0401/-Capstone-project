@@ -149,7 +149,7 @@ DEVICE_LOG_RETENTION_PER_DEVICE = int(
     os.environ.get("DEVICE_LOG_RETENTION_PER_DEVICE", "5000")
 )
 
-MQTT_BROKER = os.environ.get("MQTT_BROKER", "broker.emqx.io")
+MQTT_BROKER = os.environ.get("MQTT_BROKER", "broker.hivemq.com")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "8883"))
 MQTT_USERNAME = os.environ.get("MQTT_USERNAME", "")
 MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD", "")
