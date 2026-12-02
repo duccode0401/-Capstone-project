@@ -1,4 +1,5 @@
 #include "charge_test_screen.h"
+#include "src/libs/qrcode/qrcodegen.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,9 @@ static lv_obj_t *station_label;
 static lv_obj_t *qr_page;
 static lv_obj_t *qr_label;
 static lv_obj_t *qr_status;
+// Fits between the title and status text on the 320x240 LCD.
+enum { QR_FRAME_MAX = 172, QR_QUIET_MODULES = 4 };
+
 static lv_obj_t *qr_frame;
 static lv_obj_t *qr;
 static lv_obj_t *energy_label;
@@ -112,18 +116,20 @@ void charge_test_screen_create(void)
     lv_obj_set_style_bg_opa(qr_page, LV_OPA_COVER, 0);
     lv_obj_clear_flag(qr_page, LV_OBJ_FLAG_SCROLLABLE);
     qr_label = make_label(qr_page, "PAYMENT", &lv_font_montserrat_16,
-                          lv_color_hex(0xFFFFFF), LV_ALIGN_TOP_MID, 0, 0);
+                          lv_color_hex(0xFFFFFF), LV_ALIGN_TOP_MID, 0, -2);
     qr_status = make_label(qr_page, "Waiting for Wi-Fi setup", &lv_font_montserrat_12,
-                           lv_color_hex(0xFFD166), LV_ALIGN_BOTTOM_MID, 0, -4);
+                           lv_color_hex(0xFFD166), LV_ALIGN_BOTTOM_MID, 0, -1);
     qr_frame = lv_obj_create(qr_page);
     lv_obj_remove_style_all(qr_frame);
-    lv_obj_set_size(qr_frame, 168, 168);
+    lv_obj_set_size(qr_frame, QR_FRAME_MAX, QR_FRAME_MAX);
     lv_obj_set_style_bg_color(qr_frame, lv_color_white(), 0);
     lv_obj_set_style_bg_opa(qr_frame, LV_OPA_COVER, 0);
     lv_obj_clear_flag(qr_frame, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_align(qr_frame, LV_ALIGN_CENTER, 0, 1);
     qr = lv_qrcode_create(qr_frame);
-    lv_qrcode_set_size(qr, 136);
+    lv_qrcode_set_update_mode(qr, LV_QRCODE_UPDATE_MODE_DEFERRED);
+    // White frame supplies the quiet zone, outside the QR canvas.
+    lv_qrcode_set_quiet_zone(qr, false);
     lv_qrcode_set_dark_color(qr, lv_color_black());
     lv_qrcode_set_light_color(qr, lv_color_white());
     lv_obj_align(qr, LV_ALIGN_CENTER, 0, 0);
@@ -166,9 +172,29 @@ void charge_test_screen_set_station(const char *code)
 
 bool charge_test_screen_set_qr(const char *payload)
 {
-    if (lv_qrcode_update(qr, payload, strlen(payload)) != LV_RESULT_OK) {
+    size_t length = strlen(payload);
+    int version = qrcodegen_getMinFitVersion(qrcodegen_Ecc_MEDIUM, length);
+    if (version <= 0) {
         return false;
     }
+    int modules = qrcodegen_version2size(version);
+    int full_modules = modules + 2 * QR_QUIET_MODULES;
+    int pixels_per_module = QR_FRAME_MAX / full_modules;
+    if (pixels_per_module <= 0) {
+        return false;
+    }
+    int frame_size = full_modules * pixels_per_module;
+    int symbol_size = modules * pixels_per_module;
+    const lv_draw_buf_t *buffer = lv_canvas_get_draw_buf(qr);
+    if (!buffer || buffer->header.w != (uint32_t)symbol_size) {
+        lv_qrcode_set_size(qr, symbol_size);
+        buffer = lv_canvas_get_draw_buf(qr);
+    }
+    if (!buffer || buffer->header.w != (uint32_t)symbol_size ||
+        lv_qrcode_update(qr, payload, length) != LV_RESULT_OK) {
+        return false;
+    }
+    lv_obj_set_size(qr_frame, frame_size, frame_size);
     lv_obj_clear_flag(qr_page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(qr_frame, LV_OBJ_FLAG_HIDDEN);
     demo_qr = strncmp(payload, "SMARTCHARGE DEMO - ", sizeof("SMARTCHARGE DEMO - ") - 1) == 0;
