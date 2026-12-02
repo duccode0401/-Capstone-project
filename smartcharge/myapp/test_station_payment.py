@@ -471,8 +471,9 @@ class StationPaymentTests(TransactionTestCase):
             "transaction_date": timezone.now().astimezone(VIETNAM).strftime("%Y-%m-%d %H:%M:%S"),
             "amount_in": "10000.00",
             "amount_out": "0.00",
-            "transaction_content": order.code,
+            "transaction_content": order.qr_command["payment_content"],
         }
+        self.assertEqual(row["transaction_content"], order.code.replace("_", ""))
         response = Mock()
         response.json.return_value = {"status": 200, "transactions": [
             dict(row, id="442", transaction_content="unrelated"),
@@ -491,6 +492,46 @@ class StationPaymentTests(TransactionTestCase):
         self.assertEqual(self.order().session.status, "assigned")
         self.assertEqual(self.client.post(reverse("myapp:sepay_webhook"), {},
                                          HTTP_AUTHORIZATION="Apikey ").status_code, 404)
+
+    @override_settings(SEPAY_WEBHOOK_API_KEY="", SEPAY_API_TOKEN="fixture-api-token")
+    def test_polling_retries_rounded_bank_time_for_same_order(self):
+        self.state("alias-1", 1)
+        self.click_pay()
+        order = self.order()
+        issued = (timezone.now() - timedelta(minutes=1)).replace(second=17, microsecond=0)
+        order.expires_at = issued + timedelta(minutes=10)
+        order.save(update_fields=["expires_at"])
+        self.state("alias-1", 2, "QR_DISPLAYED", order.session_code)
+        receipt = StationTransfer.objects.create(
+            transaction_id=992, order=order, amount_vnd=10000, result="INVALID_BANK_TIME",
+        )
+        response = Mock()
+        response.json.return_value = {"status": 200, "transactions": [{
+            "id": "992", "account_number": "999999999999", "amount_in": "10000.00", "amount_out": "0.00",
+            "transaction_date": issued.astimezone(VIETNAM).strftime("%Y-%m-%d %H:%M:00"),
+            "transaction_content": order.qr_command["payment_content"],
+        }]}
+        with patch("myapp.station_payment.requests.get", return_value=response) as request:
+            poll_transfers(timezone.now())
+        self.assertEqual(request.call_args.kwargs["params"]["transaction_date_min"],
+                         issued.astimezone(VIETNAM).strftime("%Y-%m-%d %H:%M:00"))
+        receipt.refresh_from_db()
+        self.assertEqual(receipt.result, "ACCEPTED")
+        self.assertEqual(self.order().session.status, "assigned")
+
+    def test_compact_bank_memo_matches_an_existing_underscored_order(self):
+        self.state("alias-1", 1)
+        self.click_pay()
+        order = self.order()
+        order.qr_command["payment_content"] = order.code
+        order.save(update_fields=["qr_command"])
+        self.state("alias-1", 2, "QR_DISPLAYED", order.session_code)
+        compact = order.code.replace("_", "")
+        self.transfer(order, 654, content=f"IB X{compact}")
+        self.assertEqual(StationTransfer.objects.get(transaction_id=654).result, "UNMATCHED")
+        self.transfer(order, 655, content=f"IB {compact}")
+        self.assertEqual(StationTransfer.objects.get(transaction_id=655).result, "ACCEPTED")
+        self.assertIsNotNone(self.order().session_id)
 
     @override_settings(STATION_PAYMENT_MODE="demo", SEPAY_WEBHOOK_API_KEY="")
     def test_demo_sends_a_scannable_non_payable_qr(self):

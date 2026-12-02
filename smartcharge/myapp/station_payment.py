@@ -41,6 +41,7 @@ SEPAY_LIST_URL = "https://my.sepay.vn/userapi/transactions/list"
 DEMO_CODE = re.compile(r"SCD[A-F0-9]{8}")
 MEMO = re.compile(r"(?<![A-Z0-9_])ESP[0-9]{3}_10000_[0-9]{8}_[A-F0-9]{8}(?![A-Z0-9_])")
 CURRENT_MEMO = re.compile(r"(?<![A-Z0-9_])(?:ESP32_[0-9]{3}|ESP[0-9]{4})_10000_[A-F0-9]{8}(?![A-Z0-9_])")
+COMPACT_MEMO = re.compile(r"(?<![A-Z0-9_])(ESP32[0-9]{3}|ESP[0-9]{4})10000([A-F0-9]{8})(?![A-Z0-9_])")
 SHORT_MEMO = re.compile(r"(?<![A-Z0-9_])(ESP[0-9]{3})([0-9]{8})([A-F0-9]{8})(?![A-Z0-9_])")
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 logger = logging.getLogger(__name__)
@@ -206,7 +207,8 @@ def _binding_confirmed(port, now):
 
 def _payable_qr(order):
     memo = order.qr_command.get("payment_content")
-    return not DEMO_CODE.fullmatch(order.code) and memo == order.code and wire.valid_memo(memo)
+    return (not DEMO_CODE.fullmatch(order.code)
+            and memo in (order.code, order.code.replace("_", "")) and wire.valid_memo(memo))
 
 
 def _demo_payload(code):
@@ -258,11 +260,12 @@ def prepare_order(port_id, now):
     demo_mode = demo()
     if not demo_mode and not live():
         return None
-    memo = f"SCD{session_code}" if demo_mode else _payment_memo(logical, session_code)
+    code = f"SCD{session_code}" if demo_mode else _payment_memo(logical, session_code)
+    memo = code if demo_mode else code.replace("_", "")
     if not wire.valid_memo(memo):
         return None
     order = PaymentOrder(
-        port=port, code=memo,
+        port=port, code=code,
         session_code=session_code, amount_vnd=AMOUNT,
         expires_at=now + (DEMO_LIFETIME if demo_mode else ORDER_LIFETIME), station_active=True,
     )
@@ -491,6 +494,9 @@ def _transfer_references(event):
             value = value.upper()
             full_matches.update(MEMO.findall(value))
             full_matches.update(CURRENT_MEMO.findall(value))
+            for device, session in COMPACT_MEMO.findall(value):
+                prefix = f"{device[:5]}_{device[5:]}" if len(device) == 8 else device
+                full_matches.add(f"{prefix}_{AMOUNT}_{session}")
             shortened_matches.update(f"{station}_{AMOUNT}_{date}_{code}"
                            for station, date, code in SHORT_MEMO.findall(value))
     return full_matches, shortened_matches
@@ -525,7 +531,7 @@ def poll_transfers(now):
     earliest = recent_orders.order_by("expires_at").values_list("expires_at", flat=True).first()
     if earliest is None:
         return
-    lookback = (earliest - ORDER_LIFETIME).astimezone(VIETNAM)
+    lookback = (earliest - ORDER_LIFETIME).astimezone(VIETNAM).replace(second=0, microsecond=0)
     try:
         response = requests.get(
             SEPAY_LIST_URL,
@@ -552,11 +558,11 @@ def poll_transfers(now):
         full, shortened = _transfer_references(event)
         references = full | shortened
         if references and recent_orders.filter(code__in=references).exists():
-            reconcile(event, timezone.now())
+            reconcile(event, timezone.now(), minute_precision=True)
 
 
 @transaction.atomic
-def reconcile(event, now):
+def reconcile(event, now, *, minute_precision=False):
     tx_id, amount = event.get("id"), event.get("transferAmount")
     if (type(tx_id) is not int or not 0 < tx_id < 2**63
             or type(amount) is not int or not 0 < amount < 2**63
@@ -574,13 +580,21 @@ def reconcile(event, now):
         transaction_id=tx_id, defaults={"order": order, "amount_vnd": amount, "result": "UNMATCHED"},
     )
     if not created:
-        return JsonResponse({"success": True})
+        retry_bank_time = (
+            minute_precision and order is not None and receipt.order_id == order.pk
+            and receipt.amount_vnd == amount and receipt.result == "INVALID_BANK_TIME"
+        )
+        if not retry_bank_time:
+            return JsonResponse({"success": True})
     if order:
         date = event.get("transactionDate")
         try:
             paid_at = datetime.strptime(date, "%Y-%m-%d %H:%M:%S").replace(tzinfo=VIETNAM)
         except (TypeError, ValueError):
             paid_at = None
+        issued_at = (order.expires_at - ORDER_LIFETIME).replace(microsecond=0)
+        if minute_precision and paid_at is not None and paid_at.second == 0:
+            issued_at = issued_at.replace(second=0)
         logical = routes().get(port.device.device_id)
         key = device_key(logical)
         if amount != AMOUNT:
@@ -593,7 +607,7 @@ def reconcile(event, now):
             receipt.result = "LATE"
         elif code not in full_matches or not _payable_qr(order):
             receipt.result = "MEMO_REVIEW"
-        elif not paid_at or not (order.expires_at - ORDER_LIFETIME).replace(microsecond=0) <= paid_at <= now:
+        elif not paid_at or not issued_at <= paid_at <= now:
             receipt.result = "INVALID_BANK_TIME"
         else:
             can_start = (
@@ -680,7 +694,7 @@ def _selected_station(station, configured, now, requested_session=None):
         result["can_pay"] = bool(payable or port.payment_state.get("status") == "READY")
         show_qr = payable and requested_session == order.session_code
         if show_qr and _displayed(port, order):
-            result.update(status="Chờ thanh toán", qr=_order_qr(order), memo=order.code, can_pay=False)
+            result.update(status="Chờ thanh toán", qr=_order_qr(order), memo=order.qr_command["payment_content"], can_pay=False)
         elif show_qr:
             result.update(status="Đang chờ trụ hiển thị mã VietQR", can_pay=False)
         elif result["can_pay"]:

@@ -25,7 +25,7 @@ All messages also carry `signature`. Reject unknown fields, duplicate keys and i
 
 `expires_at` is Unix UTC seconds. Verify against a trusted clock and reject expired messages, including 0. Web issues QR for up to 10 minutes and START for up to 90 seconds. ESP32 sets STATE and SYNC expiry to no more than 120 seconds in the future. ACK binds to the referenced command or state ID and carries neither a sequence nor an expiry. `energy_wh` is a JSON string in decimal Wh with exactly three fractional digits, e.g. `"0.000"`, and at most nine integer digits. Use unsigned fixed-point values with no leading zeros except for zero itself.
 
-New orders use a memo such as `ESP0001_10000_A7F3C921` in `payment_content` and VietQR 62/08. The station prefix, fixed VND amount and session code fit the 25-character limit. Amount is in tag 54. `qr_payload` is the same raw ASCII EMVCo/NAPAS string rendered by Web and firmware. Its tag 63 contains uppercase CRC-16/CCITT-FALSE (initial 0xffff, polynomial 0x1021) over the ASCII payload through `6304`.
+New orders use a memo such as `ESP000110000A7F3C921` in `payment_content` and VietQR 62/08. The station prefix, fixed VND amount and session code fit the 25-character limit. Amount is in tag 54. `qr_payload` is the same raw ASCII EMVCo/NAPAS string rendered by Web and firmware. Its tag 63 contains uppercase CRC-16/CCITT-FALSE (initial 0xffff, polynomial 0x1021) over the ASCII payload through `6304`.
 
 ## Canonical HMAC
 
